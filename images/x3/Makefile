@@ -18,8 +18,12 @@ out/x3_kern.bpf.o: bpf/x3_kern.c inc/x3_abi.h
 out/x3_kern.skel.h: out/x3_kern.bpf.o
 	$(BPFTOOL) gen skeleton $< name x3_kern_bpf > $@
 
-x3cap: src/x3cap.c inc/x3_abi.h out/x3_kern.skel.h
-	$(CC) $(CFLAGS) -Iinc -Iout -o $@ $< -lbpf
+SRCS    := src/x3cap.c src/t3.c src/x3.c
+XML_CFLAGS := $(shell pkg-config --cflags libxml-2.0)
+XML_LIBS   := $(shell pkg-config --libs libxml-2.0)
+
+x3cap: $(SRCS) src/agent.h inc/x3_abi.h out/x3_kern.skel.h
+	$(CC) $(CFLAGS) -Iinc -Iout -Isrc $(XML_CFLAGS) -o $@ $(SRCS) -lbpf $(XML_LIBS)
 
 clean:
 	rm -rf out x3cap

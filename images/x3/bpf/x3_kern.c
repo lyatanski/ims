@@ -5,9 +5,15 @@
  *
  * x3_targets holds the media endpoints under interception, filled from the
  * CC-TF's LI_T3 triggers. A UDP packet whose destination is one of them is
- * copied on ingress, and on egress one whose source is one of a
- * Bidirectional trigger. The copy is the IP packet, from its header on,
- * pushed to the x3_events ring buffer for the agent to wrap into X3 PDUs.
+ * copied, and one whose source is one of a Bidirectional trigger: for an
+ * endpoint of this node the first arrive (tc ingress) and the second leave
+ * (tc egress), for a remote one (X3_REMOTE) the other way round. The copy is
+ * the IP packet, from its header on, pushed to the x3_events ring buffer for
+ * the agent to wrap into X3 PDUs.
+ *
+ * A packet between two endpoints of this node goes over lo, which the
+ * agent attaches to as well: each of them is seen once there, leaving and
+ * arriving, so neither is copied twice.
  *
  * Every packet goes on unchanged, captured or not: interception must never
  * affect the service (TS 33.128 5.2.1).
@@ -66,7 +72,7 @@ static __always_inline void count(__u32 stat)
 }
 
 static __always_inline void capture(struct __sk_buff* skb, __u32 l3_off,
-                                    __u32 task, __u8 match, __u8 ingress)
+                                    __u32 handle, __u8 match, __u8 ingress)
 {
     struct x3_event* ev = bpf_ringbuf_reserve(&x3_events, sizeof(*ev), 0);
     if (!ev) {
@@ -89,7 +95,7 @@ static __always_inline void capture(struct __sk_buff* skb, __u32 l3_off,
     }
 
     ev->ts_boot_ns = bpf_ktime_get_boot_ns();
-    ev->task       = task;
+    ev->handle     = handle;
     ev->pkt_len    = pkt_len;
     ev->ifindex    = skb->ifindex;
     ev->cap_len    = len;
@@ -143,32 +149,39 @@ static __always_inline int parse(struct __sk_buff* skb, __u32* l3_off,
     return 1;
 }
 
-/* TC_ACT_UNSPEC hands the packet to the next filter on the hook, if any,
- * as if this one were not there */
-SEC("tc")
-int x3_ingress(struct __sk_buff* skb)
+/* The packet against both its ends: its destination, matched when it
+ * arrives at a local endpoint or leaves for a remote one, and its source,
+ * matched (Bidirectional only) when it leaves a local endpoint or arrives
+ * from a remote one */
+static __always_inline void match(struct __sk_buff* skb, __u8 ingress)
 {
     struct x3_key src = {}, dst = {};
     __u32         l3_off;
 
     if (!parse(skb, &l3_off, &src, &dst))
-        return TC_ACT_UNSPEC;
+        return;
+    __u8 want = ingress ? 0 : X3_REMOTE;
+
     struct x3_target* t = bpf_map_lookup_elem(&x3_targets, &dst);
-    if (t)
-        capture(skb, l3_off, t->task, X3_MATCH_DST, 1);
+    if (t && (t->flags & X3_REMOTE) == want)
+        capture(skb, l3_off, t->handle, X3_MATCH_DST, ingress);
+    t = bpf_map_lookup_elem(&x3_targets, &src);
+    if (t && (t->flags & X3_REMOTE) != want && t->scope == X3_BIDIRECTIONAL)
+        capture(skb, l3_off, t->handle, X3_MATCH_SRC, ingress);
+}
+
+/* TC_ACT_UNSPEC hands the packet to the next filter on the hook, if any,
+ * as if this one were not there */
+SEC("tc")
+int x3_ingress(struct __sk_buff* skb)
+{
+    match(skb, 1);
     return TC_ACT_UNSPEC;
 }
 
 SEC("tc")
 int x3_egress(struct __sk_buff* skb)
 {
-    struct x3_key src = {}, dst = {};
-    __u32         l3_off;
-
-    if (!parse(skb, &l3_off, &src, &dst))
-        return TC_ACT_UNSPEC;
-    struct x3_target* t = bpf_map_lookup_elem(&x3_targets, &src);
-    if (t && t->scope == X3_BIDIRECTIONAL)
-        capture(skb, l3_off, t->task, X3_MATCH_SRC, 0);
+    match(skb, 0);
     return TC_ACT_UNSPEC;
 }

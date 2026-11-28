@@ -1,26 +1,28 @@
 // SPDX-License-Identifier: (BSD-2-Clause OR GPL-2.0)
-/* x3cap: loads and attaches the X3 capture program (bpf/x3_kern.c) and
- * drains its ring buffer, and manages its target map from the command line.
+/* x3cap: the CC-POI agent of the media node (TS 33.127 7.4.4, TS 33.128
+ * 7.12.5/7.12.6). It loads and attaches the X3 capture program
+ * (bpf/x3_kern.c), takes the CC-TF's LI_T3 triggers (t3.c) into its target
+ * map, and delivers what it captures as xCC over LI_X3 (x3.c).
  *
- *   x3cap run -i IFACE [-d DIR] [-v]       load, pin the maps in DIR, attach
- *                                           to IFACE's tc ingress and egress
- *   x3cap add ADDR PORT TASK [bi|uni] [-d DIR]
- *   x3cap del ADDR PORT [-d DIR]
- *   x3cap list [-d DIR]
- *   x3cap stats [-d DIR]
+ *   x3cap run -i IFACE [-i IFACE ...] -t [ADDR:]PORT [-n NEID] [-d DIR] [-v]
+ *                                     attach to each IFACE's tc ingress and
+ *                                     egress, pin the maps in DIR, take
+ *                                     LI_T3 on PORT, and run
+ *   x3cap list [-d DIR]               the media endpoints matched on
+ *   x3cap stats [-d DIR]              packets captured, dropped, truncated
  *
- * The packets are only counted here (and printed with -v): wrapping them into
- * X3 PDUs (ETSI TS 103 221-2) and delivering them to the MDF3 is the agent's
- * job, which is to replace "run". "add" and "del" stand in for its LI_T3
- * triggers.
+ * IFACE is the media node's core-side interface and lo: two endpoints of the
+ * node (the two legs of a call between its own users) talk over lo. All of
+ * them have to have the same link-layer header length.
  *
- * -v prints the addresses of intercepted media, which identify the target's
- * call: lab use only.
+ * -v logs each Task, and the media endpoint it matches on, which identifies
+ * the target's call: lab use only.
  */
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <getopt.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -28,21 +30,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include <linux/if_ether.h>
-#include <linux/ip.h>
-#include <linux/ipv6.h>
-#include <linux/udp.h>
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 
-#include "x3_abi.h"
+#include <libxml/parser.h>
+
+#include "agent.h"
 
 /* The skeleton embeds the BPF object as one very long string literal */
 #pragma clang diagnostic push
@@ -58,12 +61,26 @@
  * instead of adding a second pair */
 #define TC_HANDLE   0x58
 #define TC_PRIORITY 0x58
+#define MAX_IFACES  4
 
 static const char* const map_names[] = {"x3_targets", "x3_events", "x3_stats"};
 
+struct dest   dests[MAX_DESTS];
+struct task*  tasks;
+struct group* groups;
+int           targets_fd = -1;
+bool          verbose;
+const char*   ne_id;
+
 static volatile sig_atomic_t stop;
-static bool                  verbose;
+static int                   epfd = -1;
 static unsigned long long    events;
+
+/* What an epoll event is for */
+struct watch {
+    int   kind;
+    void* ptr;
+};
 
 /* libbpf's warnings, less the kernel's answer to creating the clsact qdisc
  * when it is there already, which is not an error */
@@ -149,63 +166,208 @@ static void tc_detach(int ifindex, enum bpf_tc_attach_point ap)
     bpf_tc_detach(&hook, &opts);
 }
 
-static void print_event(const struct x3_event* ev)
-{
-    char     s[INET6_ADDRSTRLEN] = "?", d[INET6_ADDRSTRLEN] = "?";
-    unsigned sp = 0, dp = 0;
+/* --- The event loop ------------------------------------------------------ */
 
-    if (ev->cap_len >= sizeof(struct iphdr) && (ev->data[0] >> 4) == 4) {
-        const struct iphdr* ip = (const void*)ev->data;
-        inet_ntop(AF_INET, &ip->saddr, s, sizeof(s));
-        inet_ntop(AF_INET, &ip->daddr, d, sizeof(d));
-        unsigned off = ip->ihl * 4u;
-        if (ev->cap_len >= off + sizeof(struct udphdr)) {
-            const struct udphdr* udp = (const void*)(ev->data + off);
-            sp = ntohs(udp->source);
-            dp = ntohs(udp->dest);
-        }
-    } else if (ev->cap_len >= sizeof(struct ipv6hdr) + sizeof(struct udphdr)) {
-        const struct ipv6hdr* ip6 = (const void*)ev->data;
-        const struct udphdr*  udp = (const void*)(ev->data + sizeof(*ip6));
-        inet_ntop(AF_INET6, &ip6->saddr, s, sizeof(s));
-        inet_ntop(AF_INET6, &ip6->daddr, d, sizeof(d));
-        sp = ntohs(udp->source);
-        dp = ntohs(udp->dest);
-    }
-    printf("task %u %s %s [%s]:%u -> [%s]:%u len %u cap %u\n", ev->task,
-           ev->match == X3_MATCH_DST ? "dst" : "src",
-           ev->ingress ? "ingress" : "egress", s, sp, d, dp, ev->pkt_len,
-           ev->cap_len);
-    fflush(stdout);
+/* The watches, by fd: epoll hands back data.ptr only */
+static struct watch* watch_of(int fd);
+static int           watch_set(int fd, struct watch* w);
+
+int loop_mod(int fd, uint32_t ev, int kind, void* ptr)
+{
+    (void)kind;
+    (void)ptr;
+    struct watch* w = watch_of(fd);
+    if (!w)
+        return -1;
+    struct epoll_event e = {.events = ev, .data.ptr = w};
+    return epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &e);
 }
 
-static int on_event(void* ctx, void* data, size_t len)
+void loop_del(int fd)
 {
-    (void)ctx;
-    if (len < sizeof(struct x3_event))
-        return 0;
-    events++;
-    if (verbose)
-        print_event(data);
+    struct watch* w = watch_of(fd);
+    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+    if (w)
+        watch_set(fd, NULL);
+    free(w);
+}
+
+/* epoll keeps no fd -> data lookup of its own; a table indexed by fd does */
+static struct watch** watches;
+static size_t         nwatches;
+
+static struct watch* watch_of(int fd)
+{
+    return fd >= 0 && (size_t)fd < nwatches ? watches[fd] : NULL;
+}
+
+static int watch_set(int fd, struct watch* w)
+{
+    if ((size_t)fd >= nwatches) {
+        size_t         n = nwatches ? nwatches : 256;
+        while (n <= (size_t)fd)
+            n *= 2;
+        struct watch** t = realloc(watches, n * sizeof(*t));
+        if (!t)
+            return -1;
+        memset(t + nwatches, 0, (n - nwatches) * sizeof(*t));
+        watches  = t;
+        nwatches = n;
+    }
+    watches[fd] = w;
     return 0;
 }
 
-static int cmd_run(const char* ifname, const char* dir)
+int loop_add(int fd, uint32_t ev, int kind, void* ptr)
+{
+    struct watch* w = malloc(sizeof(*w));
+    if (!w)
+        return -1;
+    w->kind              = kind;
+    w->ptr               = ptr;
+    struct epoll_event e = {.events = ev, .data.ptr = w};
+    if (watch_set(fd, w) < 0 || epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &e) < 0) {
+        watch_set(fd, NULL);
+        free(w);
+        return -1;
+    }
+    return 0;
+}
+
+/* --- Endpoint groups ----------------------------------------------------- */
+
+static bool key_local(const struct x3_key* k)
+{
+    struct ifaddrs *ifa, *i;
+    bool            local = false;
+    if (getifaddrs(&ifa) < 0)
+        return true;
+    for (i = ifa; i && !local; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != k->family)
+            continue;
+        if (k->family == AF_INET)
+            local = memcmp(&((struct sockaddr_in*)i->ifa_addr)->sin_addr, k->addr, 4) == 0;
+        else
+            local = memcmp(&((struct sockaddr_in6*)i->ifa_addr)->sin6_addr, k->addr, 16) == 0;
+    }
+    freeifaddrs(ifa);
+    return local;
+}
+
+static int group_sync(int gi)
+{
+    struct group*    g = &groups[gi];
+    struct x3_target v = {.handle = (uint32_t)gi, .scope = X3_UNIDIRECTIONAL, .flags = g->flags};
+    for (int k = 0; k < g->ntasks; k++)
+        if (tasks[g->tasks[k]].scope == X3_BIDIRECTIONAL)
+            v.scope = X3_BIDIRECTIONAL;
+    if (bpf_map_update_elem(targets_fd, &g->key, &v, BPF_ANY)) {
+        fprintf(stderr, "x3cap: target map: %s\n", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* Task ti onto the group of its endpoint, made if there is none */
+int group_attach(int ti)
+{
+    struct task* t    = &tasks[ti];
+    int          gi   = -1, fresh = -1;
+    for (int i = 0; i < MAX_TASKS && gi < 0; i++) {
+        if (groups[i].used && memcmp(&groups[i].key, &t->key, sizeof(t->key)) == 0)
+            gi = i;
+        else if (!groups[i].used && fresh < 0)
+            fresh = i;
+    }
+    if (gi < 0) {
+        if (fresh < 0)
+            return -1;
+        gi = fresh;
+        memset(&groups[gi], 0, sizeof(groups[gi]));
+        groups[gi].used  = true;
+        groups[gi].key   = t->key;
+        groups[gi].flags = key_local(&t->key) ? 0 : X3_REMOTE;
+    }
+    struct group* g = &groups[gi];
+    if (g->ntasks == KEY_TASKS) {
+        if (g->ntasks == 0)
+            g->used = false;
+        return -1;
+    }
+    g->tasks[g->ntasks++] = ti;
+    t->group              = gi;
+    if (group_sync(gi) < 0) {
+        group_detach(ti);
+        return -1;
+    }
+    return 0;
+}
+
+void group_detach(int ti)
+{
+    struct task*  t = &tasks[ti];
+    struct group* g = &groups[t->group];
+    if (!g->used)
+        return;
+    for (int k = 0; k < g->ntasks; k++) {
+        if (g->tasks[k] == ti) {
+            g->tasks[k] = g->tasks[--g->ntasks];
+            break;
+        }
+    }
+    if (g->ntasks == 0) {
+        bpf_map_delete_elem(targets_fd, &g->key);
+        g->used = false;
+    } else {
+        group_sync(t->group);
+    }
+}
+
+/* --- run ------------------------------------------------------------------ */
+
+static int on_ring(void* ctx, void* data, size_t len)
+{
+    (void)ctx;
+    events++;
+    x3_deliver(data, len);
+    return 0;
+}
+
+static int cmd_run(char** ifnames, int nif, const char* t3, const char* dir)
 {
     char                path[256];
-    struct x3_kern_bpf* skel     = NULL;
-    struct ring_buffer* rb       = NULL;
-    bool                in_att   = false, eg_att = false;
+    struct x3_kern_bpf* skel = NULL;
+    struct ring_buffer* rb   = NULL;
+    int                 ifindex[MAX_IFACES];
+    int                 attached = 0;
     int                 rc       = 1;
-    int                 ifindex  = (int)if_nametoindex(ifname);
-    int                 l2       = l2_len(ifname);
+    int                 l2       = -1;
+    int                 lfd = -1, tfd = -1;
 
-    if (!ifindex) {
-        fprintf(stderr, "x3cap: no interface %s\n", ifname);
-        return 1;
+    for (int i = 0; i < nif; i++) {
+        ifindex[i] = (int)if_nametoindex(ifnames[i]);
+        if (!ifindex[i]) {
+            fprintf(stderr, "x3cap: no interface %s\n", ifnames[i]);
+            return 1;
+        }
+        int l = l2_len(ifnames[i]);
+        if (l < 0)
+            return 1;
+        if (l2 >= 0 && l != l2) {
+            fprintf(stderr, "x3cap: %s: link-layer header of %d bytes, not %d\n", ifnames[i], l, l2);
+            return 1;
+        }
+        l2 = l;
     }
-    if (l2 < 0 || ensure_bpffs(dir) < 0)
+    if (ensure_bpffs(dir) < 0)
         return 1;
+
+    tasks  = calloc(MAX_TASKS, sizeof(*tasks));
+    groups = calloc(MAX_TASKS, sizeof(*groups));
+    if (!tasks || !groups)
+        return 1;
+    for (int i = 0; i < MAX_DESTS; i++)
+        dests[i].fd = -1;
 
     /* Pins left by a run that did not exit cleanly would keep its targets */
     for (size_t i = 0; i < sizeof(map_names) / sizeof(*map_names); i++)
@@ -222,6 +384,7 @@ static int cmd_run(const char* ifname, const char* dir)
         fprintf(stderr, "x3cap: load failed\n");
         goto out;
     }
+    targets_fd = bpf_map__fd(skel->maps.x3_targets);
 
     struct bpf_map* maps[] = {skel->maps.x3_targets, skel->maps.x3_events,
                               skel->maps.x3_stats};
@@ -233,52 +396,98 @@ static int cmd_run(const char* ifname, const char* dir)
         }
     }
 
-    if (tc_attach(ifindex, BPF_TC_INGRESS, bpf_program__fd(skel->progs.x3_ingress))) {
-        fprintf(stderr, "x3cap: attach to %s ingress failed\n", ifname);
-        goto out;
+    for (; attached < nif; attached++) {
+        if (tc_attach(ifindex[attached], BPF_TC_INGRESS, bpf_program__fd(skel->progs.x3_ingress))
+            || tc_attach(ifindex[attached], BPF_TC_EGRESS, bpf_program__fd(skel->progs.x3_egress))) {
+            fprintf(stderr, "x3cap: attach to %s failed\n", ifnames[attached]);
+            tc_detach(ifindex[attached], BPF_TC_INGRESS);
+            goto out;
+        }
     }
-    in_att = true;
-    if (tc_attach(ifindex, BPF_TC_EGRESS, bpf_program__fd(skel->progs.x3_egress))) {
-        fprintf(stderr, "x3cap: attach to %s egress failed\n", ifname);
-        goto out;
-    }
-    eg_att = true;
 
-    rb = ring_buffer__new(bpf_map__fd(skel->maps.x3_events), on_event, NULL, NULL);
+    rb = ring_buffer__new(bpf_map__fd(skel->maps.x3_events), on_ring, NULL, NULL);
     if (!rb) {
         fprintf(stderr, "x3cap: ring buffer: %s\n", strerror(errno));
         goto out;
     }
 
+    epfd = epoll_create1(EPOLL_CLOEXEC);
+    lfd  = t3_listen(t3);
+    tfd  = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (epfd < 0 || lfd < 0 || tfd < 0)
+        goto out;
+    struct itimerspec its = {.it_interval = {1, 0}, .it_value = {1, 0}};
+    timerfd_settime(tfd, 0, &its, NULL);
+    static int kind_timer = 0;
+    if (loop_add(ring_buffer__epoll_fd(rb), EPOLLIN, LOOP_RING, NULL) < 0
+        || loop_add(lfd, EPOLLIN, LOOP_T3_LISTEN, NULL) < 0
+        || loop_add(tfd, EPOLLIN, 0, &kind_timer) < 0) {
+        fprintf(stderr, "x3cap: epoll: %s\n", strerror(errno));
+        goto out;
+    }
+    x3_clock_sync();
+
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    printf("x3cap: attached to %s (ifindex %d, l2 %d), maps in %s\n", ifname,
-           ifindex, l2, dir);
+    signal(SIGPIPE, SIG_IGN);
+    printf("x3cap: attached to");
+    for (int i = 0; i < nif; i++)
+        printf(" %s", ifnames[i]);
+    printf(" (l2 %d), maps in %s, NE %s\n", l2, dir, ne_id ? ne_id : "any");
     fflush(stdout);
 
     while (!stop) {
-        int n = ring_buffer__poll(rb, 1000);
-        if (n < 0 && n != -EINTR) {
-            fprintf(stderr, "x3cap: poll: %s\n", strerror(-n));
+        struct epoll_event ev[64];
+        int                n = epoll_wait(epfd, ev, 64, 1000);
+        if (n < 0 && errno != EINTR) {
+            fprintf(stderr, "x3cap: epoll_wait: %s\n", strerror(errno));
             goto out;
+        }
+        for (int i = 0; i < n; i++) {
+            struct watch* w = ev[i].data.ptr;
+            switch (w->kind) {
+            case LOOP_RING:
+                ring_buffer__consume(rb);
+                break;
+            case LOOP_T3_LISTEN:
+                t3_accept(lfd);
+                break;
+            case LOOP_T3_CONN:
+                t3_conn_event(w->ptr, ev[i].events);
+                break;
+            case LOOP_DEST:
+                x3_dest_event(w->ptr, ev[i].events);
+                break;
+            default: {
+                uint64_t ticks;
+                if (read(tfd, &ticks, sizeof(ticks)) > 0)
+                    x3_timer(time(NULL));
+            }
+            }
         }
     }
     rc = 0;
 
 out:
     /* Detach and unpin: no target outlives the process */
-    if (eg_att)
-        tc_detach(ifindex, BPF_TC_EGRESS);
-    if (in_att)
-        tc_detach(ifindex, BPF_TC_INGRESS);
+    for (int i = 0; i < attached; i++) {
+        tc_detach(ifindex[i], BPF_TC_EGRESS);
+        tc_detach(ifindex[i], BPF_TC_INGRESS);
+    }
     for (size_t i = 0; i < sizeof(map_names) / sizeof(*map_names); i++)
         if (pin_path(path, sizeof(path), dir, map_names[i]) == 0)
             unlink(path);
     ring_buffer__free(rb);
     x3_kern_bpf__destroy(skel);
     printf("x3cap: detached, %llu packets captured\n", events);
+    for (int i = 0; i < MAX_DESTS; i++)
+        if (dests[i].used)
+            printf("x3cap: destination %s: %llu PDUs sent, %llu dropped, %llu connections\n",
+                   dests[i].did, dests[i].sent, dests[i].dropped, dests[i].connects);
     return rc;
 }
+
+/* --- list, stats ---------------------------------------------------------- */
 
 static int open_map(const char* dir, const char* name)
 {
@@ -289,73 +498,6 @@ static int open_map(const char* dir, const char* name)
     if (fd < 0)
         fprintf(stderr, "x3cap: %s: %s (is \"x3cap run\" up?)\n", path, strerror(errno));
     return fd;
-}
-
-static int parse_key(const char* addr, const char* port, struct x3_key* key)
-{
-    char*         end;
-    unsigned long p = strtoul(port, &end, 10);
-
-    memset(key, 0, sizeof(*key));
-    if (*end || p == 0 || p > 65535) {
-        fprintf(stderr, "x3cap: bad port %s\n", port);
-        return -1;
-    }
-    key->port = htons((__u16)p);
-    if (inet_pton(AF_INET, addr, key->addr) == 1) {
-        key->family = AF_INET;
-    } else if (inet_pton(AF_INET6, addr, key->addr) == 1) {
-        key->family = AF_INET6;
-    } else {
-        fprintf(stderr, "x3cap: bad address %s\n", addr);
-        return -1;
-    }
-    return 0;
-}
-
-static int cmd_add(char** argv, int argc, const char* dir)
-{
-    struct x3_key    key;
-    struct x3_target val = {.scope = X3_BIDIRECTIONAL};
-    char*            end;
-
-    if (argc < 3 || argc > 4 || parse_key(argv[0], argv[1], &key) < 0)
-        return 2;
-    unsigned long task = strtoul(argv[2], &end, 10);
-    if (*end || task > 0xffffffffUL) {
-        fprintf(stderr, "x3cap: bad task %s\n", argv[2]);
-        return 2;
-    }
-    val.task = (__u32)task;
-    if (argc == 4) {
-        if (strcmp(argv[3], "uni") == 0)
-            val.scope = X3_UNIDIRECTIONAL;
-        else if (strcmp(argv[3], "bi") != 0)
-            return 2;
-    }
-    int fd = open_map(dir, "x3_targets");
-    if (fd < 0)
-        return 1;
-    if (bpf_map_update_elem(fd, &key, &val, BPF_ANY)) {
-        fprintf(stderr, "x3cap: add: %s\n", strerror(errno));
-        return 1;
-    }
-    return 0;
-}
-
-static int cmd_del(char** argv, int argc, const char* dir)
-{
-    struct x3_key key;
-    if (argc != 2 || parse_key(argv[0], argv[1], &key) < 0)
-        return 2;
-    int fd = open_map(dir, "x3_targets");
-    if (fd < 0)
-        return 1;
-    if (bpf_map_delete_elem(fd, &key)) {
-        fprintf(stderr, "x3cap: del: %s\n", strerror(errno));
-        return 1;
-    }
-    return 0;
 }
 
 static int cmd_list(const char* dir)
@@ -371,8 +513,9 @@ static int cmd_list(const char* dir)
     while (bpf_map_get_next_key(fd, prev, &next) == 0) {
         if (bpf_map_lookup_elem(fd, &next, &val) == 0) {
             inet_ntop(next.family == AF_INET ? AF_INET : AF_INET6, next.addr, a, sizeof(a));
-            printf("[%s]:%u task %u %s\n", a, ntohs(next.port), val.task,
-                   val.scope == X3_BIDIRECTIONAL ? "bi" : "uni");
+            printf("[%s]:%u handle %u %s%s\n", a, ntohs(next.port), val.handle,
+                   val.scope == X3_BIDIRECTIONAL ? "bi" : "uni",
+                   val.flags & X3_REMOTE ? " remote" : "");
         }
         key  = next;
         prev = &key;
@@ -405,9 +548,7 @@ static int cmd_stats(const char* dir)
 static void usage(void)
 {
     fprintf(stderr,
-            "usage: x3cap run -i IFACE [-d DIR] [-v]\n"
-            "       x3cap add ADDR PORT TASK [bi|uni] [-d DIR]\n"
-            "       x3cap del ADDR PORT [-d DIR]\n"
+            "usage: x3cap run -i IFACE [-i IFACE ...] -t [ADDR:]PORT [-n NEID] [-d DIR] [-v]\n"
             "       x3cap list [-d DIR]\n"
             "       x3cap stats [-d DIR]\n"
             "DIR defaults to " DEFAULT_DIR "\n");
@@ -415,8 +556,10 @@ static void usage(void)
 
 int main(int argc, char** argv)
 {
-    const char* dir    = DEFAULT_DIR;
-    const char* ifname = NULL;
+    const char* dir = DEFAULT_DIR;
+    const char* t3  = NULL;
+    char*       ifnames[MAX_IFACES];
+    int         nif = 0;
     int         opt;
 
     if (argc < 2) {
@@ -425,10 +568,20 @@ int main(int argc, char** argv)
     }
     const char* cmd = argv[1];
     optind          = 2;
-    while ((opt = getopt(argc, argv, "+i:d:v")) != -1) {
+    while ((opt = getopt(argc, argv, "+i:t:n:d:v")) != -1) {
         switch (opt) {
         case 'i':
-            ifname = optarg;
+            if (nif == MAX_IFACES) {
+                fprintf(stderr, "x3cap: at most %d interfaces\n", MAX_IFACES);
+                return 2;
+            }
+            ifnames[nif++] = optarg;
+            break;
+        case 't':
+            t3 = optarg;
+            break;
+        case 'n':
+            ne_id = optarg;
             break;
         case 'd':
             dir = optarg;
@@ -441,25 +594,20 @@ int main(int argc, char** argv)
             return 2;
         }
     }
-    char** rest  = argv + optind;
-    int    nrest = argc - optind;
-    /* Options may also follow the positional arguments */
-    if (nrest >= 2 && strcmp(rest[nrest - 2], "-d") == 0) {
-        dir = rest[nrest - 1];
-        nrest -= 2;
+    if (optind != argc) {
+        usage();
+        return 2;
     }
 
     libbpf_set_strict_mode(LIBBPF_STRICT_ALL);
     libbpf_set_print(libbpf_print);
-    if (strcmp(cmd, "run") == 0 && ifname && nrest == 0)
-        return cmd_run(ifname, dir);
-    if (strcmp(cmd, "add") == 0)
-        return cmd_add(rest, nrest, dir);
-    if (strcmp(cmd, "del") == 0)
-        return cmd_del(rest, nrest, dir);
-    if (strcmp(cmd, "list") == 0 && nrest == 0)
+    if (strcmp(cmd, "run") == 0 && nif > 0 && t3) {
+        xmlInitParser();
+        return cmd_run(ifnames, nif, t3, dir);
+    }
+    if (strcmp(cmd, "list") == 0)
         return cmd_list(dir);
-    if (strcmp(cmd, "stats") == 0 && nrest == 0)
+    if (strcmp(cmd, "stats") == 0)
         return cmd_stats(dir);
     usage();
     return 2;

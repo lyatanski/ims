@@ -31,6 +31,10 @@ Not done: the TLS profile of TS 103 221-2 6.2 (the connections are plain
 TCP), the other IMS records (StartOfInterceptionForActiveIMSSession,
 IMSCCUnavailable), and reporting a Destination's faults over X1.
 
+$x2corr is the Correlation ID made from the Call-ID, for the config to hand
+to the POIs it triggers - the CC-POI over LI_T3 - so their xCC correlates
+with the xIRIs.
+
 The doc/x2.xml is not optional: src/modules/CMakeLists.txt returns from the
 loop over INCLUDE_MODULES at the first module without one, and every module
 after it is left out of the build without an error. Nor is the README made
@@ -65,10 +69,10 @@ index 0000000000..51502f9249
 +include ../../Makefile.modules
 diff --git a/src/modules/x2/README b/src/modules/x2/README
 new file mode 100644
-index 0000000000..891ff4e4d9
+index 0000000000..b6ee68812e
 --- /dev/null
 +++ b/src/modules/x2/README
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,365 @@
 +X2 Module
 +
 +   Copyright © 2026 kamailio.org
@@ -107,6 +111,10 @@ index 0000000000..891ff4e4d9
 +
 +              5.1. x2.list
 +              5.2. x2.stats
++
++        6. Pseudo-Variables
++
++              6.1. $x2corr
 +
 +   List of Examples
 +
@@ -157,6 +165,10 @@ index 0000000000..891ff4e4d9
 +
 +        5.1. x2.list
 +        5.2. x2.stats
++
++   6. Pseudo-Variables
++
++        6.1. $x2corr
 +
 +1. Overview
 +
@@ -414,6 +426,18 @@ index 0000000000..891ff4e4d9
 +...
 +kamcmd x2.stats
 +...
++
++6. Pseudo-Variables
++
++   6.1. $x2corr
++
++6.1. $x2corr
++
++   The Correlation ID x2_ims_message makes from the Call-ID of the message
++   at hand, in decimal: what the config hands to the other POIs of the
++   communication, such as the CC-POI it triggers over LI_T3 (3GPP TS
++   33.128 7.12.5.2.2), so that their PDUs correlate with the xIRIs.
++   Read-only, and null without a Call-ID.
 diff --git a/src/modules/x2/doc/Makefile b/src/modules/x2/doc/Makefile
 new file mode 100644
 index 0000000000..49484c5a62
@@ -456,10 +480,10 @@ index 0000000000..bcc8128c1e
 +</book>
 diff --git a/src/modules/x2/doc/x2_admin.xml b/src/modules/x2/doc/x2_admin.xml
 new file mode 100644
-index 0000000000..d23b19a1b6
+index 0000000000..8016ab7793
 --- /dev/null
 +++ b/src/modules/x2/doc/x2_admin.xml
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,414 @@
 +<?xml version="1.0" encoding='ISO-8859-1'?>
 +<!DOCTYPE book PUBLIC "-//OASIS//DTD DocBook XML V4.4//EN"
 +"http://www.oasis-open.org/docbook/xml/4.4/docbookx.dtd" [
@@ -859,14 +883,27 @@ index 0000000000..d23b19a1b6
 +		</example>
 +	</section>
 +	</section>
++	<section>
++	<title>Pseudo-Variables</title>
++	<section id="x2.pv.x2corr">
++		<title><varname>$x2corr</varname></title>
++		<para>
++		The Correlation ID <function>x2_ims_message</function> makes from
++		the Call-ID of the message at hand, in decimal: what the config hands
++		to the other POIs of the communication, such as the CC-POI it triggers
++		over LI_T3 (3GPP TS 33.128 7.12.5.2.2), so that their PDUs correlate
++		with the xIRIs. Read-only, and null without a Call-ID.
++		</para>
++	</section>
++	</section>
 +
 +</chapter>
 diff --git a/src/modules/x2/x2_mod.c b/src/modules/x2/x2_mod.c
 new file mode 100644
-index 0000000000..638a88b228
+index 0000000000..86514f292d
 --- /dev/null
 +++ b/src/modules/x2/x2_mod.c
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,665 @@
 +/*
 + * Copyright (C) 2026 kamailio.org
 + *
@@ -921,6 +958,7 @@ index 0000000000..638a88b228
 +#include "../../core/rpc.h"
 +#include "../../core/rpc_lookup.h"
 +#include "../../core/kemi.h"
++#include "../../core/pvar.h"
 +#include "../../core/mem/shm_mem.h"
 +#include "../../core/cfg/cfg_struct.h"
 +#include "../../core/parser/msg_parser.h"
@@ -966,6 +1004,16 @@ index 0000000000..638a88b228
 +		char *ppdir, char *psdir, char *pmatched);
 +
 +static rpc_export_t x2_rpc[];
++static int pv_get_x2corr(sip_msg_t *msg, pv_param_t *param, pv_value_t *res);
++static int x2_correlation(sip_msg_t *msg, str *s, uint64_t *corr);
++
++/* $x2corr: the Correlation ID x2_ims_message() makes from the Call-ID, for
++ * the config to hand to the POIs it triggers (the CC-POI over LI_T3), so
++ * that their PDUs correlate with the xIRIs */
++static pv_export_t mod_pvs[] = {
++	{{"x2corr", sizeof("x2corr") - 1}, PVT_OTHER, pv_get_x2corr, 0, 0, 0, 0, 0},
++	{{0, 0}, 0, 0, 0, 0, 0, 0, 0}
++};
 +
 +/* clang-format off */
 +static cmd_export_t cmds[] = {
@@ -997,7 +1045,7 @@ index 0000000000..638a88b228
 +	cmds,			 /* exported functions */
 +	params,			 /* exported parameters */
 +	0,				 /* RPC method exports */
-+	0,				 /* exported pseudo-variables */
++	mod_pvs,		 /* exported pseudo-variables */
 +	0,				 /* response handling function */
 +	mod_init,		 /* module initialization function */
 +	child_init,		 /* per-child init function */
@@ -1217,6 +1265,20 @@ index 0000000000..638a88b228
 +error:
 +	LM_ERR("not a Correlation ID: [%.*s]\n", s->len, s->s);
 +	return -1;
++}
++
++static int pv_get_x2corr(sip_msg_t *msg, pv_param_t *param, pv_value_t *res)
++{
++	static char buf[24];
++	str empty = STR_NULL;
++	uint64_t corr;
++	str s;
++
++	if(msg == NULL || x2_correlation(msg, &empty, &corr) < 0)
++		return pv_get_null(msg, param, res);
++	s.len = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)corr);
++	s.s = buf;
++	return pv_get_strval(msg, param, res, &s);
 +}
 +
 +static int x2_ipproto(int proto)
