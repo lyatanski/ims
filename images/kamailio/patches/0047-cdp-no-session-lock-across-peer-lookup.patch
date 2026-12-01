@@ -1,66 +1,785 @@
-Do not hold a cdp session lock while looking a peer up for routing.
+Route a cdp request with its session unlocked to avoid a deadlock.
 
-AAASendMessage() and AAASendRecvMessage() route a request with the
-session of its Session-Id locked (cdp_get_session()), and routing looks
-the peer up with get_peer_by_fqdn(), which takes peer_list_lock. Two other
-paths take the same locks in the other order:
+Routing takes peer_list_lock in get_peer_by_fqdn() under the session
+lock, check_application() takes it before a peer's lock and
+sm_process() takes a peer's lock before a session's. An S-CSCF at
+about 70 calls/s deadlocked on that cycle.
 
-  check_application() (cdp_has_app())  peer_list_lock, then a peer's lock
-  sm_process(Send_Message)             a peer's lock, then a session's,
-                                       in Snd_Message()
+get_routing_peer() now copies the sticky peer from the request's
+session, routes with no session locked and looks the session up again
+to store the chosen peer. The auth state machines create STR and ASR
+under the session lock but send them after unlocking it, and after
+sm_process() released the peer's lock. Send_ASR() no longer sends a
+freed ASR when routing fails.
 
-so a request being routed, a cdp_has_app() and a request being sent to
-that peer close a cycle. The S-CSCF of the load test hit it at about
-70 calls/s: a CCR-T for a BYE held the OCS peer and waited for a session
-slot, cdp_has_app() held peer_list_lock and waited for the OCS peer, and
-three initial and interim CCRs held session slots and waited for
-peer_list_lock. Every SIP worker, the cdp receiver and timer and the
-xhttp /metrics then waited behind them; the process never recovered.
+The session timer relocks a row after a state machine unlocked it and
+goes on only if the next session is still in it.
 
-get_first_connected_route() already drops the session lock around the
-sticky peer's lookup ("Don't attempt to hold two locks at same time").
-Do the same around the loop over the routing entries, which does not
-touch the session, and around the Destination-Host lookup in
-get_routing_peer(). Callers still get the session back locked.
-
+diff --git a/src/modules/cdp/authstatemachine.c b/src/modules/cdp/authstatemachine.c
+index 2706c60420..c32adbddd4 100644
+--- a/src/modules/cdp/authstatemachine.c
++++ b/src/modules/cdp/authstatemachine.c
+@@ -258,6 +258,8 @@ void add_auth_session_timers(cdp_auth_session_t *x, AAAMessage *msg)
+ 	}
+ }
+ 
++static void send_request(AAAMessage *m);
++
+ /**
+  * stateful client state machine
+  * \Note - should be called with a lock on the session and will unlock it - do not use it after!
+@@ -271,6 +273,7 @@ int auth_client_statefull_sm_process(
+ {
+ 
+ 	cdp_auth_session_t *x;
++	AAAMessage *req = 0;
+ 	int rc;
+ 	int rv = 0; //return value
+ 
+@@ -415,12 +418,12 @@ int auth_client_statefull_sm_process(
+ 				case AUTH_EV_SERVICE_TERMINATED:
+ 				case AUTH_EV_SESSION_GRACE_TIMEOUT:
+ 					x->state = AUTH_ST_DISCON;
+-					Send_STR(s, msg);
++					req = Create_STR(s, msg);
+ 					break;
+ 
+ 				case AUTH_EV_SEND_ASA_SUCCESS:
+ 					x->state = AUTH_ST_DISCON;
+-					Send_STR(s, msg);
++					req = Create_STR(s, msg);
+ 					break;
+ 
+ 				case AUTH_EV_SEND_ASA_UNSUCCESS:
+@@ -435,7 +438,7 @@ int auth_client_statefull_sm_process(
+ 					// Alberto Diez , (again this is not Diameter RFC)
+ 					x->state = AUTH_ST_DISCON;
+ 					Send_ASA(s, msg);
+-					Send_STR(s, msg);
++					req = Create_STR(s, msg);
+ 					break;
+ 
+ 				default:
+@@ -486,6 +489,7 @@ int auth_client_statefull_sm_process(
+ 			(s->cb)(AUTH_EV_SESSION_MODIFIED, s);
+ 		AAASessionsUnlock(s->hash);
+ 	}
++	send_request(req);
+ 	return rv;
+ }
+ 
+@@ -500,6 +504,7 @@ void auth_server_statefull_sm_process(
+ 		cdp_session_t *s, int event, AAAMessage *msg)
+ {
+ 	cdp_auth_session_t *x;
++	AAAMessage *req = 0;
+ 
+ 	if(!s)
+ 		return;
+@@ -604,7 +609,7 @@ void auth_server_statefull_sm_process(
+ 					//cdp_session_cleanup(s,msg);
+ 					break;
+ 				case AUTH_EV_RECV_ASA_UNSUCCESS:
+-					Send_ASR(s, msg);
++					req = Create_ASR(s, msg);
+ 					// how many times will this be done?
+ 					x->state = AUTH_ST_DISCON;
+ 					break;
+@@ -628,6 +633,7 @@ void auth_server_statefull_sm_process(
+ 			(s->cb)(AUTH_EV_SESSION_MODIFIED, s);
+ 		AAASessionsUnlock(s->hash);
+ 	}
++	send_request(req);
+ }
+ 
+ /**
+@@ -883,32 +889,38 @@ error:
+ 	return 0;
+ }
+ 
+-void Send_STR(cdp_session_t *s, AAAMessage *msg)
++/**
++ * Create an STR for a session, for send_request() to send once the session
++ * is unlocked.
++ * @param s - the session, locked
++ * @param msg - the message that triggered it, for its routing AVPs
++ * @returns the STR or null on error
++ */
++AAAMessage *Create_STR(cdp_session_t *s, AAAMessage *msg)
+ {
+ 	AAAMessage *str = 0;
+ 	AAA_AVP *avp = 0;
+-	peer *p = 0;
+ 	char x[4];
+-	LM_DBG("sending STR\n");
+-	//if (msg) LM_DBG("Send_STR() : sending STR for %d, flags %#1x endtoend %u hopbyhop %u\n",msg->commandCode,msg->flags,msg->endtoendId,msg->hopbyhopId);
+-	//else LM_DBG("Send_STR() called from AAATerminateAuthSession or some other event\n");
++	LM_DBG("creating STR\n");
++	//if (msg) LM_DBG("Create_STR() : creating STR for %d, flags %#1x endtoend %u hopbyhop %u\n",msg->commandCode,msg->flags,msg->endtoendId,msg->hopbyhopId);
++	//else LM_DBG("Create_STR() called from AAATerminateAuthSession or some other event\n");
+ 	str = AAACreateRequest(s->application_id, IMS_STR, Flag_Proxyable, s);
+ 
+ 	if(!str) {
+ 		LM_ERR("error creating STR!\n");
+-		return;
++		return 0;
+ 	}
+ 	if(!dup_routing_avps(msg, str)) {
+ 		LM_ERR("error duplicating routing AVPs!\n");
+ 		AAAFreeMessage(&str);
+-		return;
++		return 0;
+ 	}
+ 	if(s->vendor_id != 0
+ 			&& !add_vendor_specific_application_id_group(
+ 					str, s->vendor_id, s->application_id)) {
+ 		LM_ERR("error adding Vendor-Id-Specific-Application-Id Group!\n");
+ 		AAAFreeMessage(&str);
+-		return;
++		return 0;
+ 	}
+ 
+ 	if(s->dest_host.len) {
+@@ -947,38 +959,28 @@ void Send_STR(cdp_session_t *s, AAAMessage *msg)
+ 	AAAAddAVPToMessage(str, avp, str->avpList.tail);
+ 	//todo - add all the other avps
+ 
+-	/* we are already locked on the auth session*/
+-	p = get_routing_peer(s, str);
+-
+-	if(!p) {
+-		LM_ERR("unable to get routing peer in Send_STR \n");
+-		if(str)
+-			AAAFreeMessage(&str); //needed in frequency
+-		return;
+-	}
+-	//if (str) LM_CRIT("Send_STR() : sending STR  %d, flags %#1x endtoend %u hopbyhop %u\n",str->commandCode,str->flags,str->endtoendId,str->hopbyhopId);
+-	if(!peer_send_msg(p, str)) {
+-		LM_DBG("Send_STR peer_send_msg return error!\n");
+-		if(str)
+-			AAAFreeMessage(&str); //needed in frequency
+-	} else {
+-		LM_DBG("success sending STR\n");
+-	}
++	return str;
+ }
+ 
+-void Send_ASR(cdp_session_t *s, AAAMessage *msg)
++/**
++ * Create an ASR for a session, for send_request() to send once the session
++ * is unlocked.
++ * @param s - the session, locked
++ * @param msg - the message that triggered it
++ * @returns the ASR or null on error
++ */
++AAAMessage *Create_ASR(cdp_session_t *s, AAAMessage *msg)
+ {
+ 	AAAMessage *asr = 0;
+ 	AAA_AVP *avp = 0;
+-	peer *p = 0;
+ 	char x[4];
+ 
+-	LM_DBG("sending ASR\n");
++	LM_DBG("creating ASR\n");
+ 	asr = AAACreateRequest(s->application_id, IMS_ASR, Flag_Proxyable, s);
+ 
+ 	if(!asr) {
+ 		LM_ERR("error creating ASR!\n");
+-		return;
++		return 0;
+ 	}
+ 
+ 	set_4bytes(x, s->application_id);
+@@ -992,16 +994,90 @@ void Send_ASR(cdp_session_t *s, AAAMessage *msg)
+ 	AAAAddAVPToMessage(asr, avp, asr->avpList.tail);
+ 	//todo - add all the other avps
+ 
+-	p = get_routing_peer(s, asr);
+-	if(!p) {
+-		LM_ERR("unable to get routing peer\n");
+-		AAAFreeMessage(&asr); //needed in frequency
++	return asr;
++}
++
++/** a request held by send_request() */
++typedef struct held_request
++{
++	AAAMessage *m;
++	struct held_request *next;
++} held_request_t;
++
++/** how many peer locks this process took in sm_process() and holds */
++static int requests_held = 0;
++/** the requests held meanwhile, oldest first */
++static held_request_t *held_head = 0, *held_tail = 0;
++
++/**
++ * Hold the requests the session state machines create from now on, until
++ * auth_release_requests(): sm_process() takes a peer's lock, and routing
++ * under it takes peer_list_lock, which check_application() and peer_timer()
++ * take before a peer's lock. Snd_Message() runs the state machines there.
++ */
++void auth_hold_requests(void)
++{
++	requests_held++;
++}
++
++/**
++ * Send the requests held since auth_hold_requests(), once the last peer
++ * lock of this process is released.
++ */
++void auth_release_requests(void)
++{
++	held_request_t *h;
++
++	if(--requests_held > 0)
++		return;
++	while((h = held_head)) {
++		held_head = h->next;
++		if(!held_head)
++			held_tail = 0;
++		send_request(h->m);
++		pkg_free(h);
+ 	}
++}
+ 
+-	if(!peer_send_msg(p, asr)) {
+-		LM_ERR("unable to send message\n");
+-		AAAFreeMessage(&asr); //needed in frequency
++/**
++ * Send a request a session state machine created, once it unlocked the
++ * session: routing must not run under a session lock, see
++ * get_routing_peer(), nor under a peer's lock, see auth_hold_requests().
++ * @param m - the request, freed on error; nothing is done if null
++ */
++static void send_request(AAAMessage *m)
++{
++	peer *p;
++	held_request_t *h;
++
++	if(!m)
++		return;
++	if(requests_held) {
++		h = pkg_malloc(sizeof(held_request_t));
++		if(!h) {
++			PKG_MEM_ERROR;
++			AAAFreeMessage(&m);
++			return;
++		}
++		h->m = m;
++		h->next = 0;
++		if(held_tail)
++			held_tail->next = h;
++		else
++			held_head = h;
++		held_tail = h;
++		return;
++	}
++	p = get_routing_peer(m);
++	if(!p) {
++		LM_ERR("unable to get routing peer for request %d\n", m->commandCode);
++		AAAFreeMessage(&m);
++		return;
++	}
++	if(!peer_send_msg(p, m)) {
++		LM_ERR("unable to send request %d\n", m->commandCode);
++		AAAFreeMessage(&m);
+ 	} else {
+-		LM_DBG("success sending ASR\n");
++		LM_DBG("success sending request %d\n", m->commandCode);
+ 	}
+ }
+diff --git a/src/modules/cdp/authstatemachine.h b/src/modules/cdp/authstatemachine.h
+index d3344f2c94..0aeba384b8 100644
+--- a/src/modules/cdp/authstatemachine.h
++++ b/src/modules/cdp/authstatemachine.h
+@@ -64,7 +64,10 @@ void auth_server_stateless_sm_process(
+ 
+ void Send_ASA(cdp_session_t *s, AAAMessage *msg);
+ 
+-void Send_STR(cdp_session_t *s, AAAMessage *msg);
+-void Send_ASR(cdp_session_t *s, AAAMessage *msg);
++AAAMessage *Create_STR(cdp_session_t *s, AAAMessage *msg);
++AAAMessage *Create_ASR(cdp_session_t *s, AAAMessage *msg);
++
++void auth_hold_requests(void);
++void auth_release_requests(void);
+ 
+ #endif
+diff --git a/src/modules/cdp/diameter_comm.c b/src/modules/cdp/diameter_comm.c
+index 95818e876d..e816b7074f 100644
+--- a/src/modules/cdp/diameter_comm.c
++++ b/src/modules/cdp/diameter_comm.c
+@@ -134,14 +134,9 @@ int AAAAddResponseHandler(AAAResponseHandler_f *f, void *param)
+ AAAReturnCode AAASendMessage(AAAMessage *message,
+ 		AAATransactionCallback_f *callback_f, void *callback_param)
+ {
+-	cdp_session_t *cdp_session;
+ 	peer *p;
+-	cdp_session = cdp_get_session(message->sessionId->data);
+ 
+-	p = get_routing_peer(cdp_session, message);
+-	if(cdp_session) {
+-		AAASessionsUnlock(cdp_session->hash);
+-	}
++	p = get_routing_peer(message);
+ 	if(!p) {
+ 		LM_ERR("Can't find a suitable connected peer in the routing table.\n");
+ 		goto error;
+@@ -250,14 +245,9 @@ AAAMessage *AAASendRecvMessage(AAAMessage *message)
+ 	AAAMessage *ans;
+ 	struct timeval start, stop;
+ 	long elapsed_usecs = 0, elapsed_millis = 0;
+-	cdp_session_t *cdp_session;
+ 
+ 	gettimeofday(&start, NULL);
+-	cdp_session = cdp_get_session(message->sessionId->data);
+-	p = get_routing_peer(cdp_session, message);
+-	if(cdp_session) {
+-		AAASessionsUnlock(cdp_session->hash);
+-	}
++	p = get_routing_peer(message);
+ 	if(!p) {
+ 		LM_ERR("Can't find a suitable connected peer in the routing table.\n");
+ 		goto error;
+diff --git a/src/modules/cdp/peerstatemachine.c b/src/modules/cdp/peerstatemachine.c
+index 9ded6855f2..b41562f966 100644
+--- a/src/modules/cdp/peerstatemachine.c
++++ b/src/modules/cdp/peerstatemachine.c
+@@ -90,8 +90,10 @@ int sm_process(
+ 	peer_event_t next_event;
+ 	int msg_received = 0;
+ 
+-	if(!peer_locked)
++	if(!peer_locked) {
+ 		lock_get(p->lock);
++		auth_hold_requests();
++	}
+ 	LM_DBG("Peer %.*s State %s Event %s\n", p->fqdn.len, p->fqdn.s,
+ 			dp_states[p->state], dp_events[event - 101]);
+ 
+@@ -525,16 +527,20 @@ int sm_process(
+ 			}
+ 			break;
+ 	}
+-	if(!peer_locked)
++	if(!peer_locked) {
+ 		lock_release(p->lock);
++		auth_release_requests();
++	}
+ 
+ 	if(msg_received)
+ 		Rcv_Process(p, msg);
+ 
+ 	return 1;
+ error:
+-	if(!peer_locked)
++	if(!peer_locked) {
+ 		lock_release(p->lock);
++		auth_release_requests();
++	}
+ 	return 0;
+ }
+ 
 diff --git a/src/modules/cdp/routing.c b/src/modules/cdp/routing.c
-index 24ffd98..1fc1674 100644
+index 03bc6431e6..bf5269b5b9 100644
 --- a/src/modules/cdp/routing.c
 +++ b/src/modules/cdp/routing.c
-@@ -110,6 +110,13 @@ peer *get_first_connected_route(
+@@ -41,6 +41,7 @@
+ #include "peermanager.h"
+ #include "diameter_api.h"
+ #include "math.h"
++#include "../../core/ut.h"
+ 
+ #define LB_MAX_PEERS \
+ 	20 /**< maximum peers that can be loadbalanced accross i.e. same metric */
+@@ -71,11 +72,14 @@ int peer_handles_application(peer *p, int app_id)
+ 
+ /**
+  * Get the first peer that is connected from the list of routing entries.
++ * @param sticky - FQDN of the sticky peer of the session, empty if none
+  * @param r - the list of routing entries to look into
++ * @param chosen - set to the peer picked from the routing entries, for the
++ * caller to make it the sticky peer of the session
+  * @returns - the peer or null if none connected
+  */
+-peer *get_first_connected_route(
+-		cdp_session_t *cdp_session, routing_entry *r, int app_id)
++static peer *get_first_connected_route(
++		str *sticky, routing_entry *r, int app_id, peer **chosen)
+ {
+ 	peer *peers[LB_MAX_PEERS];
+ 	int peer_count = 0;
+@@ -86,27 +90,18 @@ peer *get_first_connected_route(
+ 	time_t least_recent_time;
+ 	struct timespec time_spec;
+ 
+-	if(cdp_session) {
++	if(sticky->len > 0) {
+ 		/*try and find an already used peer for this session - sticky*/
+-		if((cdp_session->sticky_peer_fqdn.len > 0)
+-				&& cdp_session->sticky_peer_fqdn.s) {
+-			//we have an old sticky peer. let's make sure it's up and connected before we use it.
+-			AAASessionsUnlock(
+-					cdp_session
+-							->hash); /*V1.1 - Don't attempt to hold two locks at same time */
+-			p = get_peer_by_fqdn(&cdp_session->sticky_peer_fqdn);
+-			AAASessionsLock(
+-					cdp_session
+-							->hash); /*V1.1 - As we were...no call seems to pass cdp_session unlocked */
+-			if(p && !p->disabled && (p->state == I_Open || p->state == R_Open)
+-					&& (peer_handles_application(p, app_id)
+-							|| peer_handles_application(p, RELAY_APP_ID))) {
+-				p->last_selected = time(NULL);
+-				LM_DBG("Found a sticky peer [%.*s] for this session - "
+-					   "re-using\n",
+-						p->fqdn.len, p->fqdn.s);
+-				return p;
+-			}
++		//we have an old sticky peer. let's make sure it's up and connected before we use it.
++		p = get_peer_by_fqdn(sticky);
++		if(p && !p->disabled && (p->state == I_Open || p->state == R_Open)
++				&& (peer_handles_application(p, app_id)
++						|| peer_handles_application(p, RELAY_APP_ID))) {
++			p->last_selected = time(NULL);
++			LM_DBG("Found a sticky peer [%.*s] for this session - "
++				   "re-using\n",
++					p->fqdn.len, p->fqdn.s);
++			return p;
  		}
  	}
  
-+	/* get_peer_by_fqdn() takes peer_list_lock, and check_application()
-+	 * takes it before a peer's lock, while sm_process() takes a peer's lock
-+	 * before a session's (Snd_Message()): holding the session lock across
-+	 * it closes that cycle, and every SIP worker of a busy CSCF ends up
-+	 * waiting in it. The loop does not touch the session. */
-+	if(cdp_session)
-+		AAASessionsUnlock(cdp_session->hash);
- 	for(i = r; i; i = i->next) {
- 		if(peer_count >= LB_MAX_PEERS)
- 			break;
-@@ -139,6 +146,9 @@ peer *get_first_connected_route(
- 		}
- 	}
+@@ -164,26 +159,34 @@ peer *get_first_connected_route(
+ 							   / 1.0e3); // Convert nanoseconds to microseconds
+ 	LM_DBG("chosen peer [%.*s]\n", p->fqdn.len, p->fqdn.s);
  
-+	if(cdp_session)
-+		AAASessionsLock(cdp_session->hash);
+-	if(cdp_session) {
+-		if(cdp_session->sticky_peer_fqdn_buflen <= p->fqdn.len) {
+-			LM_DBG("not enough storage for sticky peer - allocating more\n");
+-			if(cdp_session->sticky_peer_fqdn.s)
+-				shm_free(cdp_session->sticky_peer_fqdn.s);
+-
+-			cdp_session->sticky_peer_fqdn.s =
+-					(char *)shm_malloc(p->fqdn.len + 1);
+-			if(!cdp_session->sticky_peer_fqdn.s) {
+-				LM_ERR("no more shm memory\n");
+-				return 0;
+-			}
+-			cdp_session->sticky_peer_fqdn_buflen = p->fqdn.len + 1;
+-			memset(cdp_session->sticky_peer_fqdn.s, 0, p->fqdn.len + 1);
++	*chosen = p;
++	return p;
++}
 +
- 	if(peer_count == 0) {
- 		return 0;
++/**
++ * Make a peer the sticky peer of a session.
++ * @param cdp_session - the session, locked
++ * @param p - the peer
++ */
++static void set_sticky_peer(cdp_session_t *cdp_session, peer *p)
++{
++	if(cdp_session->sticky_peer_fqdn_buflen <= p->fqdn.len) {
++		LM_DBG("not enough storage for sticky peer - allocating more\n");
++		if(cdp_session->sticky_peer_fqdn.s)
++			shm_free(cdp_session->sticky_peer_fqdn.s);
++
++		cdp_session->sticky_peer_fqdn.s = (char *)shm_malloc(p->fqdn.len + 1);
++		if(!cdp_session->sticky_peer_fqdn.s) {
++			LM_ERR("no more shm memory\n");
++			cdp_session->sticky_peer_fqdn.len = 0;
++			cdp_session->sticky_peer_fqdn_buflen = 0;
++			return;
+ 		}
+-		cdp_session->sticky_peer_fqdn.len = p->fqdn.len;
+-		memcpy(cdp_session->sticky_peer_fqdn.s, p->fqdn.s, p->fqdn.len);
++		cdp_session->sticky_peer_fqdn_buflen = p->fqdn.len + 1;
++		memset(cdp_session->sticky_peer_fqdn.s, 0, p->fqdn.len + 1);
  	}
-@@ -258,7 +268,12 @@ peer *get_routing_peer(cdp_session_t *cdp_session, AAAMessage *m)
+-
+-	return p;
++	cdp_session->sticky_peer_fqdn.len = p->fqdn.len;
++	memcpy(cdp_session->sticky_peer_fqdn.s, p->fqdn.s, p->fqdn.len);
+ }
  
- 	if(destination_host.len) {
- 		/* There is a destination host present in the message try and route directly there */
-+		/* not under the session lock: see get_first_connected_route() */
-+		if(cdp_session)
+ 
+@@ -192,8 +195,8 @@ peer *get_first_connected_route(
+  * This allows the main routing to try multiple times, e.g. in case it finds
+  * multiple application ids in the message.
+  */
+-peer *get_routing_peer_by_app_id(
+-		cdp_session_t *cdp_session, str destination_realm, int app_id)
++static peer *get_routing_peer_by_app_id(
++		str *sticky, str destination_realm, int app_id, peer **chosen)
+ {
+ 	peer *p = 0;
+ 	routing_realm *rr = 0;
+@@ -213,7 +216,7 @@ peer *get_routing_peer_by_app_id(
+ 							   == 0)
+ 				break;
+ 		if(rr) {
+-			p = get_first_connected_route(cdp_session, rr->routes, app_id);
++			p = get_first_connected_route(sticky, rr->routes, app_id, chosen);
+ 			if(p)
+ 				return p;
+ 			else
+@@ -226,7 +229,8 @@ peer *get_routing_peer_by_app_id(
+ 
+ 	// 2. Try the DefaultRoute table
+ 	LM_DBG("no routing peer found, trying default route\n");
+-	p = get_first_connected_route(cdp_session, config->r_table->routes, app_id);
++	p = get_first_connected_route(
++			sticky, config->r_table->routes, app_id, chosen);
+ 	if(!p) {
+ 		LM_WARN("No connected DefaultRoute peer found for app_id %d.\n",
+ 				app_id);
+@@ -240,10 +244,13 @@ peer *get_routing_peer_by_app_id(
+  * be in the routing table at all).
+  * - Then we look for a connected peer in the specific realm for the Destination-Realm AVP
+  * - Then we look for the first connected peer in the default routes
++ * @param sticky - FQDN of the sticky peer of the session, empty if none
+  * @param m - the Diameter message to find the destination peer for
++ * @param chosen - set to the peer picked from the routing table, for the
++ * caller to make it the sticky peer of the session
+  * @returns - the connected peer or null if none connected found
+  */
+-peer *get_routing_peer(cdp_session_t *cdp_session, AAAMessage *m)
++static peer *find_routing_peer(str *sticky, AAAMessage *m, peer **chosen)
+ {
+ 	str destination_realm = {0, 0}, destination_host = {0, 0};
+ 	AAA_AVP *avp, *avp2;
+@@ -291,7 +298,7 @@ peer *get_routing_peer(cdp_session_t *cdp_session, AAAMessage *m)
+ 		if(avp2 && avp2->data.len >= 4) {
+ 			app_id = get_4bytes(avp2->data.s);
+ 			p = get_routing_peer_by_app_id(
+-					cdp_session, destination_realm, app_id);
++					sticky, destination_realm, app_id, chosen);
+ 			if(p) {
+ 				AAAFreeAVPList(&group);
+ 				return p;
+@@ -303,7 +310,7 @@ peer *get_routing_peer(cdp_session_t *cdp_session, AAAMessage *m)
+ 		if(avp2 && avp2->data.len >= 4) {
+ 			app_id = get_4bytes(avp2->data.s);
+ 			p = get_routing_peer_by_app_id(
+-					cdp_session, destination_realm, app_id);
++					sticky, destination_realm, app_id, chosen);
+ 			if(p) {
+ 				AAAFreeAVPList(&group);
+ 				return p;
+@@ -318,7 +325,8 @@ peer *get_routing_peer(cdp_session_t *cdp_session, AAAMessage *m)
+ 			m, 0, AVP_Auth_Application_Id, 0, AAA_FORWARD_SEARCH);
+ 	if(avp && avp->data.len >= 4) {
+ 		app_id = get_4bytes(avp->data.s);
+-		p = get_routing_peer_by_app_id(cdp_session, destination_realm, app_id);
++		p = get_routing_peer_by_app_id(
++				sticky, destination_realm, app_id, chosen);
+ 		if(p)
+ 			return p;
+ 	}
+@@ -327,7 +335,8 @@ peer *get_routing_peer(cdp_session_t *cdp_session, AAAMessage *m)
+ 			m, 0, AVP_Acct_Application_Id, 0, AAA_FORWARD_SEARCH);
+ 	if(avp && avp->data.len >= 4) {
+ 		app_id = get_4bytes(avp->data.s);
+-		p = get_routing_peer_by_app_id(cdp_session, destination_realm, app_id);
++		p = get_routing_peer_by_app_id(
++				sticky, destination_realm, app_id, chosen);
+ 		if(p)
+ 			return p;
+ 	}
+@@ -336,3 +345,47 @@ peer *get_routing_peer(cdp_session_t *cdp_session, AAAMessage *m)
+ 
+ 	return 0;
+ }
++
++/**
++ * Get the peer to send a request to, see find_routing_peer().
++ * The session of the request's Session-Id, if any, gives the sticky peer
++ * and keeps the one chosen. Call it with no session locked.
++ * @param m - the Diameter message to find the destination peer for
++ * @returns - the connected peer or null if none connected found
++ */
++peer *get_routing_peer(AAAMessage *m)
++{
++	str sticky = {0, 0};
++	cdp_session_t *cdp_session = 0;
++	peer *p, *chosen = 0;
++
++	/* get_peer_by_fqdn() takes peer_list_lock, which check_application()
++	 * and peer_timer() take before a peer's lock, while sm_process() takes
++	 * a peer's lock before a session's (Snd_Message()): routing under the
++	 * session lock closes that cycle, and every SIP worker of a busy CSCF
++	 * ends up waiting in it. Routing needs the session only for its sticky
++	 * peer, so copy that and route with the session unlocked. */
++	if(m->sessionId)
++		cdp_session = cdp_get_session(m->sessionId->data);
++	if(cdp_session) {
++		if(cdp_session->sticky_peer_fqdn.len > 0
++				&& cdp_session->sticky_peer_fqdn.s
++				&& pkg_str_dup(&sticky, &cdp_session->sticky_peer_fqdn) < 0)
++			sticky.len = 0;
++		AAASessionsUnlock(cdp_session->hash);
++	}
++
++	p = find_routing_peer(&sticky, m, &chosen);
++
++	if(sticky.s)
++		pkg_free(sticky.s);
++	/* the session may have been dropped meanwhile: look it up again */
++	if(chosen && m->sessionId) {
++		cdp_session = cdp_get_session(m->sessionId->data);
++		if(cdp_session) {
++			set_sticky_peer(cdp_session, chosen);
 +			AAASessionsUnlock(cdp_session->hash);
- 		p = get_peer_by_fqdn(&destination_host);
-+		if(cdp_session)
-+			AAASessionsLock(cdp_session->hash);
- 		if(p && (p->state == I_Open || p->state == R_Open)
- 				&& (peer_handles_application(p, app_id)
- 						|| peer_handles_application(p, RELAY_APP_ID))) {
++		}
++	}
++	return p;
++}
+diff --git a/src/modules/cdp/routing.h b/src/modules/cdp/routing.h
+index 0ef05c958f..e9f8a0c0ca 100644
+--- a/src/modules/cdp/routing.h
++++ b/src/modules/cdp/routing.h
+@@ -51,6 +51,6 @@
+ #include "utils.h"
+ #include "session.h"
+ 
+-peer *get_routing_peer(cdp_session_t *cdp_session, AAAMessage *m);
++peer *get_routing_peer(AAAMessage *m);
+ 
+ #endif
+diff --git a/src/modules/cdp/session.c b/src/modules/cdp/session.c
+index 6915c6eaa0..d2f2cc1de2 100644
+--- a/src/modules/cdp/session.c
++++ b/src/modules/cdp/session.c
+@@ -460,53 +460,66 @@ void cdp_sessions_log()
+ 	}
+ }
+ 
++/**
++ * Tell whether a session is in a hash table row.
++ * @param hash - the row, locked
++ * @param s - the session
++ */
++static int session_in_row(int hash, cdp_session_t *s)
++{
++	cdp_session_t *x;
++
++	for(x = sessions[hash].head; x; x = x->next)
++		if(x == s)
++			return 1;
++	return 0;
++}
++
+ int cdp_sessions_timer(time_t now, void *ptr)
+ {
+-	int hash;
++	int hash, unlocked;
+ 	cdp_session_t *x, *n;
+ 	for(hash = 0; hash < sessions_hash_size; hash++) {
+ 		AAASessionsLock(hash);
+ 		for(x = sessions[hash].head; x; x = n) {
+ 			n = x->next;
++			/* every state machine call unlocks the row; the branches that
++			 * call none clear this */
++			unlocked = 1;
+ 			switch(x->type) {
+ 				case ACCT_CC_CLIENT:
+-					if(x->u.cc_acc.type == ACC_CC_TYPE_SESSION) {
+-						//check for old, stale sessions, we need to do something more elegant
+-						//here to ensure that if a CCR start record is sent and the client never sends anything
+-						//else that we catch it and clean up the session from within CDP, calling all callbacks, etc
+-						if((time(0) > (x->u.cc_acc.discon_time
+-									   + GRACE_DISCON_TIMEOUT))
+-								&& (x->u.cc_acc.state == ACC_CC_ST_DISCON)) {
+-							cc_acc_client_stateful_sm_process(
+-									x, ACC_CC_EV_SESSION_STALE, 0);
+-						}
+-						//check reservation timers - again here we are assuming CC-Time applications
+-						time_t last_res_timestamp =
+-								x->u.cc_acc.last_reservation_request_time;
+-						int res_valid_for =
+-								x->u.cc_acc.reserved_units_validity_time;
+-						int last_reservation = x->u.cc_acc.reserved_units;
+-						int buffer_time =
+-								15; //15 seconds - TODO: add as config parameter
+-						//we should check for reservation expiring if the state is open
+-						if(x->u.cc_acc.state == ACC_CC_ST_OPEN) {
+-							if(last_res_timestamp && res_valid_for) {
+-								//we have obv already started reservations
+-								if((last_res_timestamp + res_valid_for)
+-										< (time(0) + last_reservation
+-												+ buffer_time)) {
+-									LM_DBG("reservation about to expire, "
+-										   "sending callback\n");
+-									cc_acc_client_stateful_sm_process(
+-											x, ACC_CC_EV_RSVN_WARNING, 0);
+-								}
+-							}
+-						}
+-						/* TODO: if reservation has expired we need to tear down the session. Ideally
+-						 * the client application (module) should do this but for completeness we should
+-						 * put a failsafe here too.
+-						 */
++					//check for old, stale sessions, we need to do something more elegant
++					//here to ensure that if a CCR start record is sent and the client never sends anything
++					//else that we catch it and clean up the session from within CDP, calling all callbacks, etc
++					//then check reservation timers - again here we are assuming CC-Time applications
++					//we should check for reservation expiring if the state is open,
++					//15 seconds before it does - TODO: add as config parameter
++					if(x->u.cc_acc.type == ACC_CC_TYPE_SESSION
++							&& x->u.cc_acc.state == ACC_CC_ST_DISCON
++							&& time(0) > x->u.cc_acc.discon_time
++												 + GRACE_DISCON_TIMEOUT) {
++						cc_acc_client_stateful_sm_process(
++								x, ACC_CC_EV_SESSION_STALE, 0);
++					} else if(x->u.cc_acc.type == ACC_CC_TYPE_SESSION
++							  && x->u.cc_acc.state == ACC_CC_ST_OPEN
++							  && x->u.cc_acc.last_reservation_request_time
++							  && x->u.cc_acc.reserved_units_validity_time
++							  && x->u.cc_acc.last_reservation_request_time
++												 + x->u.cc_acc
++														   .reserved_units_validity_time
++										 < time(0) + x->u.cc_acc.reserved_units
++												   + 15) {
++						LM_DBG("reservation about to expire, sending "
++							   "callback\n");
++						cc_acc_client_stateful_sm_process(
++								x, ACC_CC_EV_RSVN_WARNING, 0);
++					} else {
++						unlocked = 0;
+ 					}
++					/* TODO: if reservation has expired we need to tear down the session. Ideally
++					 * the client application (module) should do this but for completeness we should
++					 * put a failsafe here too.
++					 */
+ 					break;
+ 				case AUTH_CLIENT_STATEFULL:
+ 					if(x->u.auth.timeout >= 0 && x->u.auth.timeout <= now) {
+@@ -527,6 +540,8 @@ int cdp_sessions_timer(time_t now, void *ptr)
+ 						LM_CRIT("lifetime+grace TIMEOUT\n");
+ 						auth_client_statefull_sm_process(
+ 								x, AUTH_EV_SESSION_LIFETIME_TIMEOUT, 0);
++					} else {
++						unlocked = 0;
+ 					}
+ 					break;
+ 				case AUTH_SERVER_STATEFULL:
+@@ -548,9 +563,20 @@ int cdp_sessions_timer(time_t now, void *ptr)
+ 						LM_CRIT("lifetime+grace TIMEOUT\n");
+ 						auth_server_statefull_sm_process(
+ 								x, AUTH_EV_SESSION_LIFETIME_TIMEOUT, 0);
++					} else {
++						unlocked = 0;
+ 					}
+ 					break;
+ 				default:
++					unlocked = 0;
++					break;
++			}
++			/* the state machines unlock the row, and x may be gone and the
++			 * row changed meanwhile: go on only if n is still in it, else
++			 * leave the rest of the row to the next run */
++			if(unlocked) {
++				AAASessionsLock(hash);
++				if(n && !session_in_row(hash, n))
+ 					break;
+ 			}
+ 		}
