@@ -369,7 +369,15 @@ jobs:
         EOF
 
     - name: Test
-      run: helm test ims --logs --timeout 10m
+      id: test
+      shell: bash
+      run: helm test ims --logs --timeout 10m | tee helm-test.log
+
+    - name: Summary
+      if: always()
+      run: |
+        touch helm-test.log
+        .github/summary.py "Helm test" "${{ steps.test.outcome }}" < helm-test.log >> "$GITHUB_STEP_SUMMARY"
 
     - name: Debug
       if: always()

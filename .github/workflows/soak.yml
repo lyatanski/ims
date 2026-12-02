@@ -87,7 +87,10 @@ jobs:
       run: |
         docker compose --profile test logs --no-log-prefix test > test.log
         grep -E '^== (Summary|Call setup|Media quality)' -A3 test.log || true
-        exit "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose --profile test ps --all --quiet test)")"
+        rc=$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose --profile test ps --all --quiet test)")
+        .github/summary.py "Soak calls" "$([ "$rc" = 0 ] && echo success || echo failure)" \
+          < test.log >> "$GITHUB_STEP_SUMMARY"
+        exit "$rc"
       if: always()
     - name: Logs
       run: |
