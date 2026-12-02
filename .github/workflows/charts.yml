@@ -33,6 +33,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+    # Only for the Summary step's script; the charts come from the registry.
+    - uses: actions/checkout@v7
+      with:
+        sparse-checkout: .github
+        sparse-checkout-cone-mode: false
+
     # Dual-stack: a UE on an IPv6 PDN rides the UPF's own eth0 and the node's
     # routes on to Gm, so both need IPv6 of their own.
     - name: KinD Config

@@ -20,7 +20,7 @@ The session timer relocks a row after a state machine unlocked it and
 goes on only if the next session is still in it.
 
 diff --git a/src/modules/cdp/authstatemachine.c b/src/modules/cdp/authstatemachine.c
-index 2706c60420..ca6579e665 100644
+index b5e19243fa..89132acc25 100644
 --- a/src/modules/cdp/authstatemachine.c
 +++ b/src/modules/cdp/authstatemachine.c
 @@ -258,6 +258,8 @@ void add_auth_session_timers(cdp_auth_session_t *x, AAAMessage *msg)
@@ -32,23 +32,15 @@ index 2706c60420..ca6579e665 100644
  /**
   * stateful client state machine
   * \Note - should be called with a lock on the session and will unlock it - do not use it after!
-@@ -271,13 +273,14 @@ int auth_client_statefull_sm_process(
+@@ -271,6 +273,7 @@ int auth_client_statefull_sm_process(
  {
  
  	cdp_auth_session_t *x;
-+	AAAMessage *req = 0, *asa = 0;
++	AAAMessage *req = 0;
  	int rc;
  	int rv = 0; //return value
  
- 	if(!s) {
- 		switch(event) {
- 			case AUTH_EV_RECV_ASR:
--				Send_ASA(0, msg);
-+				Send_ASA(Create_ASA(0, msg), msg);
- 				break;
- 			default:
- 				LM_ERR("Received invalid event %d with no session!\n", event);
-@@ -415,12 +418,12 @@ int auth_client_statefull_sm_process(
+@@ -409,12 +412,12 @@ int auth_client_statefull_sm_process(
  				case AUTH_EV_SERVICE_TERMINATED:
  				case AUTH_EV_SESSION_GRACE_TIMEOUT:
  					x->state = AUTH_ST_DISCON;
@@ -63,36 +55,24 @@ index 2706c60420..ca6579e665 100644
  					break;
  
  				case AUTH_EV_SEND_ASA_UNSUCCESS:
-@@ -434,8 +437,8 @@ int auth_client_statefull_sm_process(
- 					// our brain is in the PCRF... if he says to do this , we do it
+@@ -429,7 +432,7 @@ int auth_client_statefull_sm_process(
  					// Alberto Diez , (again this is not Diameter RFC)
  					x->state = AUTH_ST_DISCON;
--					Send_ASA(s, msg);
+ 					Send_ASA(s, msg);
 -					Send_STR(s, msg);
-+					asa = Create_ASA(s, msg);
 +					req = Create_STR(s, msg);
  					break;
  
  				default:
-@@ -449,7 +452,7 @@ int auth_client_statefull_sm_process(
- 				case AUTH_EV_RECV_ASR:
- 					x->state = AUTH_ST_DISCON;
- 					//LM_INFO("state machine: i was in discon and i am going to discon\n");
--					Send_ASA(s, msg);
-+					asa = Create_ASA(s, msg);
- 					break;
- 
- 					// Just added this because it might happen if the other peer doesn't
-@@ -486,6 +489,8 @@ int auth_client_statefull_sm_process(
+@@ -480,6 +483,7 @@ int auth_client_statefull_sm_process(
  			(s->cb)(AUTH_EV_SESSION_MODIFIED, s);
  		AAASessionsUnlock(s->hash);
  	}
-+	Send_ASA(asa, msg);
 +	send_request(req);
  	return rv;
  }
  
-@@ -500,6 +505,7 @@ void auth_server_statefull_sm_process(
+@@ -494,6 +498,7 @@ void auth_server_statefull_sm_process(
  		cdp_session_t *s, int event, AAAMessage *msg)
  {
  	cdp_auth_session_t *x;
@@ -100,7 +80,7 @@ index 2706c60420..ca6579e665 100644
  
  	if(!s)
  		return;
-@@ -604,7 +610,7 @@ void auth_server_statefull_sm_process(
+@@ -598,7 +603,7 @@ void auth_server_statefull_sm_process(
  					//cdp_session_cleanup(s,msg);
  					break;
  				case AUTH_EV_RECV_ASA_UNSUCCESS:
@@ -109,7 +89,7 @@ index 2706c60420..ca6579e665 100644
  					// how many times will this be done?
  					x->state = AUTH_ST_DISCON;
  					break;
-@@ -628,6 +634,7 @@ void auth_server_statefull_sm_process(
+@@ -622,6 +627,7 @@ void auth_server_statefull_sm_process(
  			(s->cb)(AUTH_EV_SESSION_MODIFIED, s);
  		AAASessionsUnlock(s->hash);
  	}
@@ -117,75 +97,7 @@ index 2706c60420..ca6579e665 100644
  }
  
  /**
-@@ -797,30 +804,46 @@ error:
- }
- 
- /**
-- * Answers an ASR, with 5002 DIAMETER_UNKNOWN_SESSION_ID when there is no
-- * session. Like any answer it carries the request's Application-Id and goes
-- * back to the peer the request came from (RFC 6733 6.2): an ASA has no
-- * Destination-Host nor Auth-Application-Id AVP to route it by.
-+ * Create the answer to an ASR, with 5002 DIAMETER_UNKNOWN_SESSION_ID when
-+ * there is no session, for Send_ASA() to send once the session is unlocked.
-+ * Like any answer it carries the request's Application-Id.
-  * @param s - the session, NULL if unknown
-- * @param msg - the ASR, marked as answered
-+ * @param asr - the ASR received
-+ * @returns the ASA or null on error
-  */
--void Send_ASA(cdp_session_t *s, AAAMessage *msg)
-+AAAMessage *Create_ASA(cdp_session_t *s, AAAMessage *asr)
- {
- 	AAAMessage *asa;
- 	char x[4];
--	AAA_AVP *avp;
--	peer *p = msg->in_peer;
- 
--	LM_INFO("sending ASA\n");
--	asa = AAACreateResponse(msg);
-+	asa = AAACreateResponse(asr);
- 	if(!asa)
--		return;
-+		return 0;
- 	set_4bytes(x, s ? AAA_SUCCESS : AAA_UNKNOWN_SESSION_ID);
- 	AAACreateAndAddAVPToMessage(
- 			asa, AVP_Result_Code, AAA_AVP_FLAG_MANDATORY, 0, x, 4);
-+	return asa;
-+}
-+
-+/**
-+ * Send an ASA with no session locked, back to the peer the ASR came from
-+ * (RFC 6733 6.2): an ASA has no Destination-Host nor Auth-Application-Id AVP
-+ * to route it by. Looking that peer up by its Origin-Host takes
-+ * peer_list_lock, see get_routing_peer().
-+ * @param asa - the ASA, freed on error; nothing is done if null
-+ * @param asr - the ASR, marked as answered
-+ */
-+void Send_ASA(AAAMessage *asa, AAAMessage *asr)
-+{
-+	AAA_AVP *avp;
-+	peer *p;
- 
-+	if(!asa)
-+		return;
-+	LM_INFO("sending ASA\n");
-+	p = asr->in_peer;
- 	if(!p) {
--		avp = AAAFindMatchingAVP(msg, 0, AVP_Origin_Host, 0, 0);
-+		avp = AAAFindMatchingAVP(asr, 0, AVP_Origin_Host, 0, 0);
- 		if(avp)
- 			p = get_peer_by_fqdn(&avp->data);
- 	}
-@@ -834,7 +857,7 @@ void Send_ASA(cdp_session_t *s, AAAMessage *msg)
- 		AAAFreeMessage(&asa);
- 		return;
- 	}
--	msg->answered = 1;
-+	asr->answered = 1;
- }
- 
- int add_vendor_specific_application_id_group(
-@@ -883,32 +906,38 @@ error:
+@@ -862,32 +868,38 @@ error:
  	return 0;
  }
  
@@ -232,7 +144,7 @@ index 2706c60420..ca6579e665 100644
  	}
  
  	if(s->dest_host.len) {
-@@ -947,38 +976,28 @@ void Send_STR(cdp_session_t *s, AAAMessage *msg)
+@@ -926,38 +938,28 @@ void Send_STR(cdp_session_t *s, AAAMessage *msg)
  	AAAAddAVPToMessage(str, avp, str->avpList.tail);
  	//todo - add all the other avps
  
@@ -282,7 +194,7 @@ index 2706c60420..ca6579e665 100644
  	}
  
  	set_4bytes(x, s->application_id);
-@@ -992,16 +1011,90 @@ void Send_ASR(cdp_session_t *s, AAAMessage *msg)
+@@ -971,16 +973,90 @@ void Send_ASR(cdp_session_t *s, AAAMessage *msg)
  	AAAAddAVPToMessage(asr, avp, asr->avpList.tail);
  	//todo - add all the other avps
  
@@ -382,16 +294,12 @@ index 2706c60420..ca6579e665 100644
  	}
  }
 diff --git a/src/modules/cdp/authstatemachine.h b/src/modules/cdp/authstatemachine.h
-index d3344f2c94..60a91e6823 100644
+index d3344f2c94..0aeba384b8 100644
 --- a/src/modules/cdp/authstatemachine.h
 +++ b/src/modules/cdp/authstatemachine.h
-@@ -62,9 +62,13 @@ void auth_client_stateless_sm_process(
- void auth_server_stateless_sm_process(
- 		cdp_session_t *auth, int event, AAAMessage *msg);
+@@ -64,7 +64,10 @@ void auth_server_stateless_sm_process(
  
--void Send_ASA(cdp_session_t *s, AAAMessage *msg);
-+AAAMessage *Create_ASA(cdp_session_t *s, AAAMessage *asr);
-+void Send_ASA(AAAMessage *asa, AAAMessage *asr);
+ void Send_ASA(cdp_session_t *s, AAAMessage *msg);
  
 -void Send_STR(cdp_session_t *s, AAAMessage *msg);
 -void Send_ASR(cdp_session_t *s, AAAMessage *msg);
@@ -439,7 +347,7 @@ index 95818e876d..e816b7074f 100644
  		LM_ERR("Can't find a suitable connected peer in the routing table.\n");
  		goto error;
 diff --git a/src/modules/cdp/peerstatemachine.c b/src/modules/cdp/peerstatemachine.c
-index 9ded6855f2..b41562f966 100644
+index 440aee28a6..712f701f45 100644
 --- a/src/modules/cdp/peerstatemachine.c
 +++ b/src/modules/cdp/peerstatemachine.c
 @@ -90,8 +90,10 @@ int sm_process(
