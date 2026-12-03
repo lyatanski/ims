@@ -33,6 +33,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+    # Only for the Summary step's script; the charts come from the registry.
+    - uses: actions/checkout@v7
+      with:
+        sparse-checkout: .github
+        sparse-checkout-cone-mode: false
+
     # Dual-stack: a UE on an IPv6 PDN rides the UPF's own eth0 and the node's
     # routes on to Gm, so both need IPv6 of their own.
     - name: KinD Config
@@ -255,11 +261,11 @@ jobs:
                     - - subnet: 10.30.0.0/24
                         gateway: 10.30.0.1
                         rangeStart: 10.30.0.10
-                        rangeEnd: 10.30.0.250
+                        rangeEnd: 10.30.0.199
                     - - subnet: fd30::/64
                         gateway: fd30::1
                         rangeStart: fd30::10
-                        rangeEnd: fd30::fa
+                        rangeEnd: fd30::c7
                     routes:
                     - dst: 10.10.0.0/16
                       gw: 10.30.0.1
@@ -318,6 +324,42 @@ jobs:
             resources:
               requests: {cpu: 50m, memory: 32Mi}
               limits: {cpu: 1, memory: 256Mi}
+        agw:
+          media:
+            interfaces:
+            # The UE side, on the TrGW's media bridge -- on-link with its
+            # `internal` for an off-net call -- from a range of its own
+            - name: access
+              address: media0
+              network:
+                enabled: true
+                name: media
+                config:
+                  cniVersion: 0.3.1
+                  type: bridge
+                  bridge: media0
+                  isGateway: true
+                  ipam:
+                    type: host-local
+                    ranges:
+                    - - subnet: 10.30.0.0/24
+                        gateway: 10.30.0.1
+                        rangeStart: 10.30.0.200
+                        rangeEnd: 10.30.0.250
+                    - - subnet: fd30::/64
+                        gateway: fd30::1
+                        rangeStart: fd30::c8
+                        rangeEnd: fd30::fa
+                    routes:
+                    - dst: 10.10.0.0/16
+                      gw: 10.30.0.1
+                    - dst: fd10:10::/48
+                      gw: fd30::1
+            - name: core
+              alias: access
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 2, memory: 512Mi}
         dns:
           resources:
             requests: {cpu: 50m, memory: 64Mi}
@@ -333,7 +375,15 @@ jobs:
         EOF
 
     - name: Test
-      run: helm test ims --logs --timeout 10m
+      id: test
+      shell: bash
+      run: helm test ims --logs --timeout 10m | tee helm-test.log
+
+    - name: Summary
+      if: always()
+      run: |
+        touch helm-test.log
+        .github/summary.py "Helm test" "${{ steps.test.outcome }}" < helm-test.log >> "$GITHUB_STEP_SUMMARY"
 
     - name: Debug
       if: always()

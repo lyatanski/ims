@@ -15,10 +15,10 @@ the same by omission; it now sends REMOVED for the video components of
 that update.
 
 diff --git a/src/modules/ims_qos/ims_qos_mod.c b/src/modules/ims_qos/ims_qos_mod.c
-index f0232f4fce..219ebce5f6 100644
+index 9618ab8..01f0305 100644
 --- a/src/modules/ims_qos/ims_qos_mod.c
 +++ b/src/modules/ims_qos/ims_qos_mod.c
-@@ -502,6 +502,7 @@ void callback_dialog(
+@@ -503,6 +503,7 @@ void callback_dialog(
  	flow_description_t *new_fd = 0;
  	int current_has_video = 0;
  	int new_has_video = 0;
@@ -26,7 +26,7 @@ index f0232f4fce..219ebce5f6 100644
  	int must_unlock_aaa = 1;
  
  	if(rx_session_id == 0) {
-@@ -632,6 +633,8 @@ void callback_dialog(
+@@ -633,6 +634,8 @@ void callback_dialog(
  						if(strncmp(new_fd->media.s, "video", 5) == 0) {
  							LM_DBG("The new flow has a video fd in it\n");
  							new_has_video = 1;
@@ -35,7 +35,7 @@ index f0232f4fce..219ebce5f6 100644
  						}
  						new_fd = new_fd->next;
  					}
-@@ -665,7 +668,7 @@ void callback_dialog(
+@@ -666,7 +669,7 @@ void callback_dialog(
  		} else {
  			//We need to send AAR asynchronously with current fd
  			//this unlocks (or on error drops) the session
@@ -45,10 +45,10 @@ index f0232f4fce..219ebce5f6 100644
  	} else {
  		LM_DBG("Callback type not supported - just returning");
 diff --git a/src/modules/ims_qos/rx_aar.c b/src/modules/ims_qos/rx_aar.c
-index 55c1a1a205..c188cdffe4 100644
+index 3a40d39..2a2462e 100644
 --- a/src/modules/ims_qos/rx_aar.c
 +++ b/src/modules/ims_qos/rx_aar.c
-@@ -515,6 +515,17 @@ int add_media_components_using_current_flow_description(
+@@ -530,6 +530,17 @@ int add_media_components_using_current_flow_description(
  }
  
  
@@ -66,14 +66,15 @@ index 55c1a1a205..c188cdffe4 100644
  /*
   * Helper function for adding media component AVPs for each SDP stream.
   */
-@@ -587,6 +598,16 @@ int add_media_components(AAAMessage *aar, struct sip_msg *req,
- 			if(sdp_stream_num < 32 && atoi(req_sdp_stream->port.s) != 0
- 					&& atoi(rpl_sdp_stream->port.s) != 0)
- 				kept |= 1u << sdp_stream_num;
+@@ -612,6 +623,17 @@ int add_media_components(AAAMessage *aar, struct sip_msg *req,
+ 			if(!req_sdp_stream || !rpl_sdp_stream) {
+ 				break;
+ 			}
 +			/* A stream disabled by port 0 (TS 29.213 Table 6.2.1): tell the PCRF
 +			 * to remove the component it was authorised for, else it keeps
 +			 * its old authorisation (TS 29.214 5.3.16). */
-+			if(sdp_stream_num < 32 && !(kept & (1u << sdp_stream_num))
++			if(sdp_stream_num < 32
++					&& !(t_data->kept_media & (1u << sdp_stream_num))
 +					&& rx_media_was_authorised(
 +							p_session_data, sdp_stream_num + 1)) {
 +				LM_DBG("Stream %d has port 0, removing its media component\n",
@@ -83,7 +84,7 @@ index 55c1a1a205..c188cdffe4 100644
  			// Check if this is a stream to add to AAR.
  			if(req_sdp_stream->is_rtp) {
  				// Check if the src or dst port is 0. If so, then don't add to Rx AAR.
-@@ -729,7 +750,7 @@ error:
+@@ -753,7 +775,7 @@ error:
   * Sends the Authorization Authentication Request - specifically this is an asynchronous AAR sent if another update adding video has failed so we need to remove video
   */
  
@@ -92,7 +93,7 @@ index 55c1a1a205..c188cdffe4 100644
  {
  
  	AAAMessage *aar = 0;
-@@ -846,6 +867,12 @@ int rx_send_aar_update_no_video(AAASession *auth)
+@@ -870,6 +892,12 @@ int rx_send_aar_update_no_video(AAASession *auth)
  
  	add_media_components_using_current_flow_description(aar, p_session_data);
  
@@ -106,10 +107,10 @@ index 55c1a1a205..c188cdffe4 100644
  	/* Add Framed IP address AVP*/
  	if(!rx_add_framed_ip_avp(&aar->avpList, recv_ip, ip_version)) {
 diff --git a/src/modules/ims_qos/rx_aar.h b/src/modules/ims_qos/rx_aar.h
-index 6264f41a1c..38f1cd7727 100644
+index 442eea1..af84e3b 100644
 --- a/src/modules/ims_qos/rx_aar.h
 +++ b/src/modules/ims_qos/rx_aar.h
-@@ -115,7 +115,7 @@ int rx_send_aar(struct sip_msg *req, struct sip_msg *res, AAASession *auth,
+@@ -119,7 +119,7 @@ int rx_send_aar(struct sip_msg *req, struct sip_msg *res, AAASession *auth,
  		char *direction, saved_transaction_t *saved_t_data);
  
  //send AAR to remove video after failed AAR update that added video
@@ -119,10 +120,10 @@ index 6264f41a1c..38f1cd7727 100644
  
  //TODOD remove - no longer user AOR parm
 diff --git a/src/modules/ims_qos/rx_avp.c b/src/modules/ims_qos/rx_avp.c
-index 2d3cc5dc2b..3a638b1f86 100644
+index fb9e64f..e842f02 100644
 --- a/src/modules/ims_qos/rx_avp.c
 +++ b/src/modules/ims_qos/rx_avp.c
-@@ -671,6 +671,48 @@ inline int rx_add_media_component_description_avp(AAAMessage *msg, int number,
+@@ -669,6 +669,48 @@ inline int rx_add_media_component_description_avp(AAAMessage *msg, int number,
  }
  
  
@@ -172,7 +173,7 @@ index 2d3cc5dc2b..3a638b1f86 100644
  //See 3GPP TS 29.214 section 4.4.5
  
 diff --git a/src/modules/ims_qos/rx_avp.h b/src/modules/ims_qos/rx_avp.h
-index 3f14e3a485..c09dbfbb8c 100644
+index 3f14e3a..c09dbfb 100644
 --- a/src/modules/ims_qos/rx_avp.h
 +++ b/src/modules/ims_qos/rx_avp.h
 @@ -89,6 +89,7 @@ int rx_add_media_component_description_avp(AAAMessage *msg, int number,

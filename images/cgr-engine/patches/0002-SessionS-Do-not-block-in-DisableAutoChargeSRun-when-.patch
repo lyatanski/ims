@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lyubomir Yatanski <l.yatanski@gmail.com>
+Date: Tue, 1 Dec 2026 06:30:27 +0000
+Subject: [PATCH 2/2] <SessionS> Do not block in DisableAutoChargeSRun when no
+ loop runs
+
+Since b37a29ca1, setSRun creates autoChargeStop for every SRun, and
+DisableAutoChargeSRun sends on it instead of closing it. BiRPCv1ProcessEvent
+calls DisableAutoChargeSRun on every event of an existing session that has
+no *autoChargeInterval. For a session that never had autocharging, nothing
+receives on that channel, so the send blocks for good while it holds the
+SRun lock (and the Session lock, in the caller). Even with a loop running,
+the loop may be waiting for that same SRun lock.
+
+With a Diameter prepaid flow that keeps a session (*session on CCR-U and
+CCR-T), every CCR-U and CCR-T then hangs at sessions.go:1075. A goroutine
+dump of the engine shows them all in DisableAutoChargeSRun. No CCA is sent,
+nothing is debited, and an account without credit left is still granted
+its next call.
+
+Close the channel instead, which never blocks, and only when a loop runs
+(AutoChargeInterval set). Then give the SRun a fresh channel for the next
+loop. EnableAutoChargeSRun selects on the channel it started with, read
+under the lock, so it no longer reads the field unlocked.
+
+The tests cover disabling a SRun with no loop (it blocked before) and
+stopping a running loop.
+---
+ sessions/autocharge_test.go | 98 +++++++++++++++++++++++++++++++++++++
+ sessions/sessions.go        | 12 +++--
+ 2 files changed, 107 insertions(+), 3 deletions(-)
+ create mode 100644 sessions/autocharge_test.go
+
+diff --git a/sessions/autocharge_test.go b/sessions/autocharge_test.go
+new file mode 100644
+index 0000000..5c3512d
+--- /dev/null
++++ b/sessions/autocharge_test.go
+@@ -0,0 +1,98 @@
++// Copyright ITsysCOM GmbH
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package sessions
++
++import (
++	"testing"
++	"time"
++
++	"github.com/cgrates/cgrates/utils"
++)
++
++// newTestSRun creates a SRun the way BiRPCv1ProcessEvent does, through setSRun
++func newTestSRun(t *testing.T) *SRun {
++	t.Helper()
++	s := &Session{ID: "sess1", sRuns: make(map[string]*SRun)}
++	cgrEv := &utils.CGREvent{
++		Tenant:  "cgrates.org",
++		ID:      "ev1",
++		Event:   map[string]any{utils.AccountField: "1001"},
++		APIOpts: map[string]any{},
++	}
++	if _, _, err := s.setSRun(utils.MetaPrimary, cgrEv, nil, nil, nil, nil, nil, nil); err != nil {
++		t.Fatal(err)
++	}
++	return s.sRuns[utils.MetaPrimary]
++}
++
++// disableWithin fails the test if DisableAutoChargeSRun does not return in time
++func disableWithin(t *testing.T, sS *SessionS, sr *SRun) {
++	t.Helper()
++	done := make(chan struct{})
++	go func() {
++		sS.DisableAutoChargeSRun(sr)
++		close(done)
++	}()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Fatal("DisableAutoChargeSRun blocked")
++	}
++}
++
++// Every event of a session without *autoChargeInterval disables
++// autocharging, while no loop was ever started for the SRun
++func TestDisableAutoChargeSRunNoLoop(t *testing.T) {
++	sS := new(SessionS)
++	sr := newTestSRun(t)
++	stop := sr.autoChargeStop
++	disableWithin(t, sS, sr)
++	disableWithin(t, sS, sr) // and again, on the next event
++	if sr.autoChargeStop != stop {
++		t.Error("the stop channel of a SRun with no loop was replaced")
++	}
++	select {
++	case <-stop:
++		t.Error("the stop channel of a SRun with no loop was closed")
++	default:
++	}
++	// the SRun lock is free again
++	if !sr.lk.TryLock() {
++		t.Fatal("SRun lock still held")
++	}
++	sr.lk.Unlock()
++}
++
++// A running loop is stopped, and the SRun can start the next one
++func TestDisableAutoChargeSRunRunningLoop(t *testing.T) {
++	sS := new(SessionS)
++	sr := newTestSRun(t)
++	ival := time.Minute
++	sr.AutoChargeInterval = &ival
++	stop := sr.autoChargeStop // what EnableAutoChargeSRun selects on
++
++	stopped := make(chan struct{})
++	go func() { // the loop, waiting out its interval
++		select {
++		case <-stop:
++		case <-time.After(ival):
++		}
++		close(stopped)
++	}()
++	disableWithin(t, sS, sr)
++	select {
++	case <-stopped:
++	case <-time.After(time.Second):
++		t.Fatal("the loop was not stopped")
++	}
++	if sr.AutoChargeInterval != nil {
++		t.Errorf("AutoChargeInterval = %v, want nil", *sr.AutoChargeInterval)
++	}
++	if sr.autoChargeStop == nil || sr.autoChargeStop == stop {
++		t.Fatal("no fresh stop channel for the next loop")
++	}
++	// disabling again, with no loop running, must neither block nor panic
++	// on closing a closed channel
++	disableWithin(t, sS, sr)
++}
+diff --git a/sessions/sessions.go b/sessions/sessions.go
+index a7aa2aa..b7e210e 100644
+--- a/sessions/sessions.go
++++ b/sessions/sessions.go
+@@ -1004,6 +1004,7 @@ func (sS *SessionS) EnableAutoChargeSRun(s *Session, sRunID string, autoChargeIn
+ 	var origAChrIval *time.Duration // populated if the original changes
+ 	s.sRuns[sRunID].lk.Lock()
+ 	s.sRuns[sRunID].AutoChargeInterval = &autoChargeInterval
++	stop := s.sRuns[sRunID].autoChargeStop // the one DisableAutoChargeSRun closes for this loop
+ 	s.sRuns[sRunID].lk.Unlock()
+ 	for {
+ 		s.sRuns[sRunID].lk.RLock()
+@@ -1060,7 +1061,7 @@ func (sS *SessionS) EnableAutoChargeSRun(s *Session, sRunID string, autoChargeIn
+ 		s.sRuns[sRunID].lk.Unlock()
+ 
+ 		select {
+-		case <-s.sRuns[sRunID].autoChargeStop:
++		case <-stop:
+ 			return
+ 		case <-time.After(autoChargeInterval):
+ 			continue
+@@ -1071,8 +1072,13 @@ func (sS *SessionS) EnableAutoChargeSRun(s *Session, sRunID string, autoChargeIn
+ // DisableAutoChargeSRun will disable autocharging loop on a SRun
+ func (sS *SessionS) DisableAutoChargeSRun(sRun *SRun) {
+ 	sRun.lk.Lock()
+-	if sRun.autoChargeStop != nil {
+-		sRun.autoChargeStop <- struct{}{}
++	// Only a running loop is stopped: the channel exists from the SRun's
++	// creation on, and a send nobody receives would block here, holding the
++	// lock the loop itself takes. Closing never blocks, and the SRun gets a
++	// fresh channel for the next loop
++	if sRun.autoChargeStop != nil && sRun.AutoChargeInterval != nil {
++		close(sRun.autoChargeStop)
++		sRun.autoChargeStop = make(chan struct{})
+ 		sRun.AutoChargeInterval = nil
+ 	}
+ 	sRun.lk.Unlock()
