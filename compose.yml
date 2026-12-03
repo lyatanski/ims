@@ -92,6 +92,9 @@ services:
       E164CC: ${DIAL}
       E164IDD:
       E164NDD:
+      # 0 for an HSS without S-CSCF restoration (TS 23.380), which refuses
+      # every SAR that requires it
+      RESTORATION: ${RESTORATION:-1}
     configs:
     - source: scscf.xml
       target: /etc/cscf/diameter.xml
@@ -506,10 +509,12 @@ configs:
              lameduck 5s
           }
           ready
-          # ENUM (RFC 6116)
+          # ENUM (RFC 6116). ENUMPLUS=+ keeps the + in the SIP URI's user
+          # part, for an HSS that provisions the MSISDN IMPU as sip:+<msisdn>@
+          # and would read a bare sip:<msisdn>@ as an IMSI
           template IN NAPTR {
               match ^([0-9]\.)+${DIALR}\.e164\.(?P<home>mnc\d{2,3}\.mcc\d{3}\.3gppnetwork\.org)\.$$
-              answer "{{ .Name }} 1D IN NAPTR 10 100 \"u\" \"E2U+sip\" \"!^\\+(.*)$$!sip:\\1@ims.{{ .Group.home }}!\" ."
+              answer "{{ .Name }} 1D IN NAPTR 10 100 \"u\" \"E2U+sip\" \"!^\\+(.*)$$!sip:${ENUMPLUS:-}\\1@ims.{{ .Group.home }}!\" ."
               fallthrough
           }
           # A number in the tree but outside the served range: no such name.
