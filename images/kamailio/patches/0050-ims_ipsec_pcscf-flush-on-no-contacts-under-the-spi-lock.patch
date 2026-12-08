@@ -206,4 +206,4 @@ index 5aa0e05084..2add60d2bc 100644
 +int clean_spi_list_if(int (*unused)(void), int (*cleanup)(void));
  int destroy_spi_gen();
  uint32_t acquire_spi(uint32_t *spi_cid, uint32_t *spi_sid, uint16_t *cport,
- 		uint16_t *sport, uint16_t avoid_a, uint16_t avoid_b);
+ 		uint16_t *sport, uint16_t avoid_a, uint16_t avoid_b, uint32_t ue_spi_c,
