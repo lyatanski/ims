@@ -24,16 +24,17 @@ deliberately: every other update_pcontact() call site in ims_registrar_pcscf
 and ims_ipsec_pcscf passes a concrete state.
 
 diff --git a/src/modules/ims_usrloc_pcscf/udomain.c b/src/modules/ims_usrloc_pcscf/udomain.c
+index 358b71f0d1..c83bf7710f 100644
 --- a/src/modules/ims_usrloc_pcscf/udomain.c
 +++ b/src/modules/ims_usrloc_pcscf/udomain.c
 @@ -352,7 +352,9 @@ int update_pcontact(struct udomain *_d, struct pcontact_info *_ci,
  	ppublic_t *ppublic_ptr;
  	int i;
-
+ 
 -	_c->reg_state = _ci->reg_state;
 +	if(_ci->reg_state != PCONTACT_ANY) {
 +		_c->reg_state = _ci->reg_state;
 +	}
-
+ 
  	if(_ci->expires > 0) {
  		_c->expires = _ci->expires;

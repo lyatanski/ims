@@ -86,7 +86,7 @@ answer carries no Server-Name, for a terminating request to an unregistered
 user -- and is deliberately left alone here.
 
 diff --git a/src/modules/ims_icscf/cxdx_uar.c b/src/modules/ims_icscf/cxdx_uar.c
-index 7dc0283d93..0bd4017fff 100644
+index 9fe2328444..80ef9ccd8d 100644
 --- a/src/modules/ims_icscf/cxdx_uar.c
 +++ b/src/modules/ims_icscf/cxdx_uar.c
 @@ -224,6 +224,15 @@ void async_cdp_uar_callback(

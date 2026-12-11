@@ -14,7 +14,7 @@ UDP/DTLS/SCTP, which used to fail with "Not yet implemented" and left
 the component without a sub-component.
 
 diff --git a/src/modules/ims_qos/rx_aar.c b/src/modules/ims_qos/rx_aar.c
-index 2a2462e..efd88b8 100644
+index 2a2462e228..efd88b80e2 100644
 --- a/src/modules/ims_qos/rx_aar.c
 +++ b/src/modules/ims_qos/rx_aar.c
 @@ -634,8 +634,9 @@ int add_media_components(AAAMessage *aar, struct sip_msg *req,
@@ -30,7 +30,7 @@ index 2a2462e..efd88b8 100644
  				int intportA = atoi(req_sdp_stream->port.s);
  				int intportB = atoi(rpl_sdp_stream->port.s);
 diff --git a/src/modules/ims_qos/rx_avp.c b/src/modules/ims_qos/rx_avp.c
-index e842f02..9e718a4 100644
+index e842f02aa0..9e718a48b7 100644
 --- a/src/modules/ims_qos/rx_avp.c
 +++ b/src/modules/ims_qos/rx_avp.c
 @@ -372,6 +372,24 @@ inline static unsigned int sdp_b_value(str *payload, char *subtype)

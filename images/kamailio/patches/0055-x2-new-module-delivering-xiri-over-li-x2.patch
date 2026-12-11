@@ -49,24 +49,6 @@ index 0000000000..9c8de96396
 +file(GLOB MODULE_SOURCES "*.c")
 +
 +add_library(${module_name} SHARED ${MODULE_SOURCES})
-diff --git a/src/modules/x2/Makefile b/src/modules/x2/Makefile
-new file mode 100644
-index 0000000000..51502f9249
---- /dev/null
-+++ b/src/modules/x2/Makefile
-@@ -0,0 +1,12 @@
-+#
-+# x2 module makefile
-+#
-+#
-+# WARNING: do not run this directly, it should be run by the main Makefile
-+
-+include ../../Makefile.defs
-+auto_gen=
-+NAME=x2.so
-+LIBS=
-+
-+include ../../Makefile.modules
 diff --git a/src/modules/x2/README b/src/modules/x2/README
 new file mode 100644
 index 0000000000..b6ee68812e
@@ -438,16 +420,6 @@ index 0000000000..b6ee68812e
 +   communication, such as the CC-POI it triggers over LI_T3 (3GPP TS
 +   33.128 7.12.5.2.2), so that their PDUs correlate with the xIRIs.
 +   Read-only, and null without a Call-ID.
-diff --git a/src/modules/x2/doc/Makefile b/src/modules/x2/doc/Makefile
-new file mode 100644
-index 0000000000..49484c5a62
---- /dev/null
-+++ b/src/modules/x2/doc/Makefile
-@@ -0,0 +1,4 @@
-+docs = x2.xml
-+
-+docbook_dir = ../../../../doc/docbook
-+include $(docbook_dir)/Makefile.module
 diff --git a/src/modules/x2/doc/x2.xml b/src/modules/x2/doc/x2.xml
 new file mode 100644
 index 0000000000..bcc8128c1e

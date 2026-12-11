@@ -1,0 +1,50 @@
+Do not send an empty delete batch from clean_sa() and clean_policy().
+
+ipsec_cleanall() runs at startup and shutdown unless ims_usrloc_pcscf keeps
+the tunnels (db_mode 1). clean_sa() and clean_policy() dump the SAs and
+policies in the kernel, batch a delete for each one Kamailio owns and send
+the batch. When the kernel holds none, the batch is empty and sending a
+zero-length netlink message fails with ENODATA, so every start and stop in
+a clean environment logs
+
+  clean_sa(): Error sending delete SAs command via netlink socket: No data available
+  ipsec_cleanall(): Error cleaning IPSec Security associations during startup.
+
+and the same for the policies, although nothing is wrong.
+
+The dump is already the check for SAs and policies to delete: skip the send
+when it batched none, as delete_unused_sa() and delete_unused_policy() do.
+A failed send of a non-empty batch is still logged.
+
+diff --git a/src/modules/ims_ipsec_pcscf/ipsec.c b/src/modules/ims_ipsec_pcscf/ipsec.c
+index 6734a05ba7..cf3947d626 100644
+--- a/src/modules/ims_ipsec_pcscf/ipsec.c
++++ b/src/modules/ims_ipsec_pcscf/ipsec.c
+@@ -867,9 +867,10 @@ int clean_sa(struct mnl_socket *mnl_socket)
+ 		ret = mnl_socket_recvfrom(mnl_socket, buf, sizeof(buf));
+ 	}
+ 
+-	// DELETE SAs
+-	if(mnl_socket_sendto(mnl_socket, &delmsg_buf.buf, delmsg_buf.offset)
+-			== -1) {
++	// DELETE SAs - if there are any: an empty batch is an error
++	if(delmsg_buf.offset > 0
++			&& mnl_socket_sendto(mnl_socket, &delmsg_buf.buf, delmsg_buf.offset)
++					   == -1) {
+ 		LM_ERR("Error sending delete SAs command via netlink socket: %s\n",
+ 				strerror(errno));
+ 		return 1;
+@@ -916,9 +917,10 @@ int clean_policy(struct mnl_socket *mnl_socket)
+ 		ret = mnl_socket_recvfrom(mnl_socket, buf, sizeof(buf));
+ 	}
+ 
+-	// DELETE POLICIES
+-	if(mnl_socket_sendto(mnl_socket, &delmsg_buf.buf, delmsg_buf.offset)
+-			== -1) {
++	// DELETE POLICIES - if there are any: an empty batch is an error
++	if(delmsg_buf.offset > 0
++			&& mnl_socket_sendto(mnl_socket, &delmsg_buf.buf, delmsg_buf.offset)
++					   == -1) {
+ 		LM_ERR("Error sending delete policies command via netlink socket: %s\n",
+ 				strerror(errno));
+ 		return 1;

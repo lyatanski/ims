@@ -15,7 +15,7 @@ with the current ims_usrloc_scscf, whose delete_impurecord() always
 returns 0; found by gcc -fanalyzer.
 
 diff --git a/src/modules/ims_registrar_scscf/save.c b/src/modules/ims_registrar_scscf/save.c
-index 009ea96..d16766d 100644
+index d8777f19d9..22b003b499 100644
 --- a/src/modules/ims_registrar_scscf/save.c
 +++ b/src/modules/ims_registrar_scscf/save.c
 @@ -161,25 +161,12 @@ end:

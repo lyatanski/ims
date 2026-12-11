@@ -33,7 +33,7 @@ lock order is unchanged: callers already take a usrloc slot lock and then
 the SPI lock, and the cleanup takes no usrloc lock.
 
 diff --git a/src/modules/ims_ipsec_pcscf/cmd.c b/src/modules/ims_ipsec_pcscf/cmd.c
-index bb6f9a33d7..50042f20f2 100644
+index f243e6c012..e7786a5416 100644
 --- a/src/modules/ims_ipsec_pcscf/cmd.c
 +++ b/src/modules/ims_ipsec_pcscf/cmd.c
 @@ -76,7 +76,6 @@ extern int ipsec_client_port;
@@ -44,7 +44,7 @@ index bb6f9a33d7..50042f20f2 100644
  extern unsigned int ipsec_init_flag;
  
  // check http://www.asipto.com/pub/kamailio-devel-guide/#c16return_values
-@@ -2466,27 +2465,24 @@ cleanup:
+@@ -2469,27 +2468,24 @@ cleanup:
  	return ret;
  }
  
@@ -130,10 +130,10 @@ index 35da71972d..201d791717 100644
  
  static int child_init(int rank)
 diff --git a/src/modules/ims_ipsec_pcscf/spi_gen.c b/src/modules/ims_ipsec_pcscf/spi_gen.c
-index fabf042c21..a739e660df 100644
+index f297c1934d..1af1666c5b 100644
 --- a/src/modules/ims_ipsec_pcscf/spi_gen.c
 +++ b/src/modules/ims_ipsec_pcscf/spi_gen.c
-@@ -327,16 +327,11 @@ uint16_t spi_get_owner(uint32_t spi_cid, uint32_t spi_sid)
+@@ -337,16 +337,11 @@ uint16_t spi_get_owner(uint32_t spi_cid, uint32_t spi_sid)
  	return owner;
  }
  
@@ -152,7 +152,7 @@ index fabf042c21..a739e660df 100644
  	for(j = 0; j < MAX_HASH_SPI; j++) {
  		destroy_list(&spi_data->used_spis[j]);
  	}
-@@ -346,12 +341,39 @@ int clean_spi_list()
+@@ -356,12 +351,39 @@ int clean_spi_list()
  	spi_data->cport_next = spi_data->sport_next = 0;
  
  	spi_data->spi_val = spi_data->min_spi;
@@ -193,7 +193,7 @@ index fabf042c21..a739e660df 100644
  {
  	if(!spi_data) {
 diff --git a/src/modules/ims_ipsec_pcscf/spi_gen.h b/src/modules/ims_ipsec_pcscf/spi_gen.h
-index 5aa0e05084..2add60d2bc 100644
+index af22e2f702..bd799b2b2f 100644
 --- a/src/modules/ims_ipsec_pcscf/spi_gen.h
 +++ b/src/modules/ims_ipsec_pcscf/spi_gen.h
 @@ -37,6 +37,10 @@ int init_spi_gen(uint32_t spi_start_val, uint32_t spi_range,
