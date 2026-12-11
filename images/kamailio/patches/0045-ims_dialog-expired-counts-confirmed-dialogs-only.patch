@@ -12,7 +12,7 @@ Do what the BYE path does: an early dialog leaves the early count, and only
 a confirmed one goes off the active count and onto the expired one.
 
 diff --git a/src/modules/ims_dialog/dlg_handlers.c b/src/modules/ims_dialog/dlg_handlers.c
-index 6ba63b2c14..5c18c991ff 100644
+index cce8079f94..695530afd6 100644
 --- a/src/modules/ims_dialog/dlg_handlers.c
 +++ b/src/modules/ims_dialog/dlg_handlers.c
 @@ -1939,8 +1939,15 @@ void dlg_ontimeout(struct dlg_tl *tl)

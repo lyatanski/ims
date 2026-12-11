@@ -1,7 +1,8 @@
 diff --git a/src/modules/ims_charging/ro_timer.c b/src/modules/ims_charging/ro_timer.c
+index 5da10d648a..e7a5496aa5 100644
 --- a/src/modules/ims_charging/ro_timer.c
 +++ b/src/modules/ims_charging/ro_timer.c
-@@ -454,7 +454,8 @@ void ro_session_ontimeout(struct ro_tl *tl)
+@@ -453,7 +453,8 @@ void ro_session_ontimeout(struct ro_tl *tl)
  
  	if(ro_session->is_final_allocation) {
  		now = get_current_time_micro();

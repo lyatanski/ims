@@ -19,10 +19,10 @@ caller's ACK had nothing to match. Reply with t_reply_trans() on the dialog's
 transaction and leave it to tm.
 
 diff --git a/src/modules/ims_dialog/dlg_req_within.c b/src/modules/ims_dialog/dlg_req_within.c
-index 8117eba5c3..6bf94ee3f2 100644
+index 2b30bc5fa6..2d862b6f03 100644
 --- a/src/modules/ims_dialog/dlg_req_within.c
 +++ b/src/modules/ims_dialog/dlg_req_within.c
-@@ -326,6 +326,7 @@ int dlg_terminate(struct dlg_cell *dlg, struct sip_msg *msg, str *reason,
+@@ -333,6 +333,7 @@ int dlg_terminate(struct dlg_cell *dlg, struct sip_msg *msg, str *reason,
  {
  
  	struct cell *t;
@@ -30,7 +30,7 @@ index 8117eba5c3..6bf94ee3f2 100644
  	str default_reason = {"call failed", 11};
  	int cfg_cmd = 0;
  	str default_extra_headers = {0, 0};
-@@ -373,16 +374,25 @@ int dlg_terminate(struct dlg_cell *dlg, struct sip_msg *msg, str *reason,
+@@ -380,16 +381,25 @@ int dlg_terminate(struct dlg_cell *dlg, struct sip_msg *msg, str *reason,
  
  				//TODO: here we are assuming none of the CALLEE's have sent a 200, in
  				//which case we would have to send an ACK, BYE

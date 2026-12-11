@@ -26,10 +26,10 @@ new_subscriber() and free_subscriber() in the same file already memset
 their subs_t; do the same here.
 
 diff --git a/src/modules/ims_usrloc_scscf/subscribe.c b/src/modules/ims_usrloc_scscf/subscribe.c
-index fd7b28c769..7be7233805 100644
+index 97a117634b..449b4616d1 100644
 --- a/src/modules/ims_usrloc_scscf/subscribe.c
 +++ b/src/modules/ims_usrloc_scscf/subscribe.c
-@@ -386,6 +386,8 @@ int update_subscriber(impurecord_t *urec, reg_subscriber **_reg_subscriber,
+@@ -387,6 +387,8 @@ int update_subscriber(impurecord_t *urec, reg_subscriber **_reg_subscriber,
  	subs_t subs;
  	unsigned int hash_code = 0;
  	reg_subscriber *rs = *_reg_subscriber;
