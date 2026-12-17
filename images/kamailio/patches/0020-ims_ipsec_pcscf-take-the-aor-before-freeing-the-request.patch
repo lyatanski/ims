@@ -21,7 +21,7 @@ Duplicate the AOR while tmsg is still parsed, then free it, and fall back to
 the Via-built AOR when no Contact gave one.
 
 diff --git a/src/modules/ims_ipsec_pcscf/cmd.c b/src/modules/ims_ipsec_pcscf/cmd.c
-index 0c03ad60ba..e9b668cba9 100644
+index f7d59c9992..f243e6c012 100644
 --- a/src/modules/ims_ipsec_pcscf/cmd.c
 +++ b/src/modules/ims_ipsec_pcscf/cmd.c
 @@ -346,8 +346,15 @@ static int fill_contact(

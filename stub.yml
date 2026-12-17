@@ -30,15 +30,18 @@ services:
     - 3868/tcp
     restart: unless-stopped
 
-  # pro2call's eBPF UPF in place of the open5gs UPF: PFCP in userspace,
-  # while GTP-U decap, encap and routing all happen in TC eBPF, so no packet
+  # pro2call's UPF stub in place of the open5gs UPF: PFCP in Lua, while
+  # GTP-U decap, encap and routing all happen in TC eBPF, so no packet
   # crosses a tun device. Like the open5gs UPF it sets the association up
   # itself (--smf), so the SMF config stays as it is. It has no metrics
   # endpoint: its counters are the stats line it logs every 10 s.
+  # UPF_DATAPATH=1 makes it exit rather than answer PFCP with nothing
+  # forwarded when the eBPF datapath cannot load.
   upf:
     image: ghcr.io/lyatanski/pro2call
-    entrypoint: upfd
-    command: --n3 eth0 --smf smf
+    command: upf_stub.lua --n3 eth0 --smf smf
+    environment:
+      UPF_DATAPATH: 1
     expose:
     - 8805/udp
     - 2152/udp

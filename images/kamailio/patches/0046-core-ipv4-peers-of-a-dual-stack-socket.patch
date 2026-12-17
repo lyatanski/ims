@@ -30,7 +30,7 @@ A socket bound to a specific IPv6 address, or one with IPV6_V6ONLY on, is
 left as it was.
 
 diff --git a/src/core/forward.c b/src/core/forward.c
-index 792640c1a4..195c4bd913 100644
+index 6e947efbb4..17ea2e4faf 100644
 --- a/src/core/forward.c
 +++ b/src/core/forward.c
 @@ -171,6 +171,10 @@ retry:
@@ -63,10 +63,10 @@ index 792640c1a4..195c4bd913 100644
  				switch(to->s.sa_family) {
  					case AF_INET:
 diff --git a/src/core/ip_addr.h b/src/core/ip_addr.h
-index 511724c7a4..284362767f 100644
+index bd8dc913e3..50c6927843 100644
 --- a/src/core/ip_addr.h
 +++ b/src/core/ip_addr.h
-@@ -106,6 +106,7 @@ typedef enum si_flags
+@@ -113,6 +113,7 @@ typedef enum si_flags
  	SI_IS_ANY = (1 << 3),
  	SI_IS_MHOMED = (1 << 4),
  	SI_IS_VIRTUAL = (1 << 5),
@@ -74,7 +74,7 @@ index 511724c7a4..284362767f 100644
  } si_flags_t;
  
  typedef struct addr_info
-@@ -556,6 +557,47 @@ static inline unsigned short su_getport(const union sockaddr_union *su)
+@@ -563,6 +564,47 @@ static inline unsigned short su_getport(const union sockaddr_union *su)
  }
  
  
@@ -123,10 +123,10 @@ index 511724c7a4..284362767f 100644
  static inline void su_setport(union sockaddr_union *su, unsigned short port)
  {
 diff --git a/src/core/socket_info.c b/src/core/socket_info.c
-index 6eacc447f5..3edd7e8d10 100644
+index 645cdc0869..8bd9cbd921 100644
 --- a/src/core/socket_info.c
 +++ b/src/core/socket_info.c
-@@ -2815,3 +2815,45 @@ struct socket_info *find_sock_info_by_address_family(
+@@ -2816,3 +2816,45 @@ struct socket_info *find_sock_info_by_address_family(
  
  	return si;
  }
@@ -193,10 +193,10 @@ index 19b3cfbe46..fe10533c06 100644
 +
  #endif
 diff --git a/src/core/tcp_main.c b/src/core/tcp_main.c
-index b8482c1c80..411122c070 100644
+index 3d34c734fa..2357c690c9 100644
 --- a/src/core/tcp_main.c
 +++ b/src/core/tcp_main.c
-@@ -1116,6 +1116,11 @@ inline static int find_listening_sock_info(
+@@ -1122,6 +1122,11 @@ inline static int find_listening_sock_info(
  	su2ip_addr(&ip, *from);
  
  	si = find_si(&ip, 0, type);
@@ -208,7 +208,7 @@ index b8482c1c80..411122c070 100644
  
  	if(unlikely(si == 0)) {
  		si = find_sock_info_by_address_family(type, ip.af);
-@@ -1167,6 +1172,7 @@ inline static int tcp_do_connect(union sockaddr_union *server,
+@@ -1173,6 +1178,7 @@ inline static int tcp_do_connect(union sockaddr_union *server,
  {
  	int s;
  	union sockaddr_union my_name;
@@ -216,7 +216,7 @@ index b8482c1c80..411122c070 100644
  	socklen_t my_name_len;
  	struct ip_addr ip;
  	unsigned short port;
-@@ -1185,6 +1191,26 @@ inline static int tcp_do_connect(union sockaddr_union *server,
+@@ -1191,6 +1197,26 @@ inline static int tcp_do_connect(union sockaddr_union *server,
  		goto error;
  	}
  
@@ -243,7 +243,7 @@ index b8482c1c80..411122c070 100644
  	if(unlikely(from != 0)) {
  		if(unlikely(bind(s, &from->s, sockaddru_len(*from)) != 0)) {
  			LM_WARN("binding to source address %s failed: %s [%d]\n",
-@@ -1289,6 +1315,15 @@ find_socket:
+@@ -1295,6 +1321,15 @@ find_socket:
  #else
  	*res_si = find_si(&ip, port, PROTO_TCP);
  #endif
@@ -259,7 +259,7 @@ index b8482c1c80..411122c070 100644
  
  	if(unlikely(*res_si == 0)) {
  		LM_WARN("%s: could not find corresponding"
-@@ -4832,6 +4867,9 @@ static inline int handle_new_connect(struct socket_info *si)
+@@ -4851,6 +4886,9 @@ static inline int handle_new_connect(struct socket_info *si)
  		tcp_safe_close(new_sock);
  		return 1; /* success, because the accept was successful */
  	}
@@ -269,7 +269,7 @@ index b8482c1c80..411122c070 100644
  	if(unlikely(tcp_connection_limit_srcip(&su, ksr_tcp_accept_iplimit))) {
  		LM_CRIT("hit the limit of connections per source IP (%s) - rejecting\n",
  				su2a(&su, sizeof(su)));
-@@ -4859,6 +4897,8 @@ static inline int handle_new_connect(struct socket_info *si)
+@@ -4878,6 +4916,8 @@ static inline int handle_new_connect(struct socket_info *si)
  			LM_ERR("getsockname failed: %s(%d)\n", strerror(errno), errno);
  			/* go on with the 0.0.0.0 dst from the sock_info */
  		} else {
@@ -353,7 +353,7 @@ index d4c55f0ea4..3ca764dd2a 100644
  		su2ip_addr(&rcvi.src_ip, fromaddr);
  		rcvi.src_port = su_getport(fromaddr);
 diff --git a/src/main.c b/src/main.c
-index e3970c183c..7a6f1ae3ad 100644
+index 00d144e7db..8626e260d9 100644
 --- a/src/main.c
 +++ b/src/main.c
 @@ -1612,8 +1612,9 @@ int main_loop(void)

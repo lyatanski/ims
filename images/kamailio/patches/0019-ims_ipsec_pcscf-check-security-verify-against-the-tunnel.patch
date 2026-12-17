@@ -24,11 +24,10 @@ selects.
  3 files changed, 371 insertions(+)
 
 diff --git a/src/modules/ims_ipsec_pcscf/cmd.c b/src/modules/ims_ipsec_pcscf/cmd.c
-index 5f0db96b1a..0c03ad60ba 100644
+index 5f256b4c30..f7d59c9992 100644
 --- a/src/modules/ims_ipsec_pcscf/cmd.c
 +++ b/src/modules/ims_ipsec_pcscf/cmd.c
-@@ -46,7 +46,8 @@
- 
+@@ -47,6 +47,7 @@
  #include "../../core/parser/msg_parser.h"
  #include "../../core/route.h"
  #include "../../core/socket_info.h"
@@ -36,7 +35,7 @@ index 5f0db96b1a..0c03ad60ba 100644
  #include "../../lib/ims/ims_getters.h"
  #include "../../modules/tm/tm_load.h"
  #include "../ims_usrloc_pcscf/usrloc.h"
-@@ -1901,6 +1905,364 @@ cleanup:
+@@ -2006,6 +2007,364 @@ cleanup:
  	return ret;
  }
  
@@ -414,10 +413,10 @@ index 6031d26d99..f32d242b77 100644
  int ipsec_cleanall();
  int ipsec_restore_tunnels();
 diff --git a/src/modules/ims_ipsec_pcscf/ims_ipsec_pcscf_mod.c b/src/modules/ims_ipsec_pcscf/ims_ipsec_pcscf_mod.c
-index 9f08b148bb..89094747fb 100644
+index 1d94670ae1..35da71972d 100644
 --- a/src/modules/ims_ipsec_pcscf/ims_ipsec_pcscf_mod.c
 +++ b/src/modules/ims_ipsec_pcscf/ims_ipsec_pcscf_mod.c
-@@ -64,6 +64,7 @@ static int child_init(int);
+@@ -63,6 +63,7 @@ static int child_init(int);
  static void mod_destroy(void);
  static int w_create(struct sip_msg *_m, char *_d, char *_cflags);
  static int w_forward(struct sip_msg *_m, char *_d, char *_cflags);
@@ -425,7 +424,7 @@ index 9f08b148bb..89094747fb 100644
  static int w_destroy(struct sip_msg *_m, char *_d, char *_aor);
  static int w_destroy_by_contact(struct sip_msg *_m, char *_d, char *_aor,
  		char *_received_host, char *_received_port);
-@@ -94,6 +95,8 @@ static cmd_export_t cmds[] = {
+@@ -93,6 +94,8 @@ static cmd_export_t cmds[] = {
  		0, REQUEST_ROUTE | ONREPLY_ROUTE },
  	{"ipsec_forward", (cmd_function)w_forward, 2, save_fixup2,
  		free_uint_fixup, REQUEST_ROUTE | ONREPLY_ROUTE },
@@ -434,7 +433,7 @@ index 9f08b148bb..89094747fb 100644
  	{"ipsec_destroy", (cmd_function)w_destroy, 1, save_fixup2,
  		0, REQUEST_ROUTE | ONREPLY_ROUTE },
  	{"ipsec_destroy", (cmd_function)w_destroy, 2, unregister_fixup,
-@@ -563,6 +566,11 @@ static int w_create(struct sip_msg *_m, char *_d, char *_cflags)
+@@ -585,6 +588,11 @@ static int w_create(struct sip_msg *_m, char *_d, char *_cflags)
  	return ipsec_create(_m, (udomain_t *)_d, 0);
  }
  

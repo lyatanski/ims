@@ -12,7 +12,7 @@ challenge being resynchronised (Digest-AKAv1-MD5 or Digest-AKAv2-MD5),
 falling back to Digest-AKAv1-MD5.
 
 diff --git a/src/modules/ims_auth/authorize.c b/src/modules/ims_auth/authorize.c
-index 6fa9937cb6..17c8c82845 100644
+index 093c87363c..b06aac5513 100644
 --- a/src/modules/ims_auth/authorize.c
 +++ b/src/modules/ims_auth/authorize.c
 @@ -132,7 +132,7 @@ str algorithm_types[] = {{"unknown", 7}, {"AKAv1-MD5", 9}, {"AKAv2-MD5", 9},

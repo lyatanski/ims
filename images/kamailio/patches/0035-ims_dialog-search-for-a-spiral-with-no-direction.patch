@@ -19,7 +19,7 @@ dlg_onroute() and dlg_get_msg_dialog() set DLG_DIR_NONE before their
 lookups; do the same here.
 
 diff --git a/src/modules/ims_dialog/dlg_handlers.c b/src/modules/ims_dialog/dlg_handlers.c
-index d14e5e039c..ff40a2b3a4 100644
+index 6ba63b2c14..cce8079f94 100644
 --- a/src/modules/ims_dialog/dlg_handlers.c
 +++ b/src/modules/ims_dialog/dlg_handlers.c
 @@ -1680,7 +1680,7 @@ int dlg_new_dialog(

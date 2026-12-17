@@ -1,0 +1,188 @@
+Listen on every address of a cdp Acceptor, so one without bind accepts.
+
+create_socket() went through every address getaddrinfo() gave for the
+Acceptor, but could hand back one socket only, and gave up at the first
+address that failed. Without bind those addresses are 0.0.0.0 and ::: the
+first was bound and listening, :: then failed with EADDRINUSE (a dual-stack
+socket claims the IPv4 port too), and create_socket() returned failure. The
+listening IPv4 socket was left open but out of the accept loop, so every
+peer's TCP connection completed in the kernel and its CER was never read:
+no peer could connect to a cdp whose Acceptor has no bind.
+
+- create_socket() returns every socket it opened, one per address, up to 8
+  per Acceptor, and the acceptor listens on all of them.
+- An address that fails is logged and skipped instead of failing the ones
+  that worked, and its socket is closed rather than leaked.
+- When the addresses include IPv4 ones, an IPv6 socket is IPV6_V6ONLY, so
+  0.0.0.0 and :: both bind. An IPv6 address alone, such as bind="::", keeps
+  the system default (dual-stack on Linux), as before.
+
+diff --git a/src/modules/cdp/acceptor.c b/src/modules/cdp/acceptor.c
+index 82523513eb..0d012f75f1 100644
+--- a/src/modules/cdp/acceptor.c
++++ b/src/modules/cdp/acceptor.c
+@@ -77,23 +77,22 @@ void dp_del_pid(pid_t pid);
+  */
+ void acceptor_process(dp_config *cfg)
+ {
+-	int i, k;
+-	unsigned int sock;
++	int i, k, n;
+ 
+ 	LM_INFO("Acceptor process starting up...\n");
+-	listening_socks =
+-			pkg_malloc((cfg->acceptors_cnt + 1) * sizeof(unsigned int));
++	/* room for every socket of every acceptor, and the terminating 0 */
++	n = cfg->acceptors_cnt * ACCEPTOR_MAX_SOCKS + 1;
++	listening_socks = pkg_malloc(n * sizeof(unsigned int));
+ 	if(!listening_socks) {
+-		LOG_NO_MEM("pkg", (cfg->acceptors_cnt + 1) * sizeof(unsigned int));
++		LOG_NO_MEM("pkg", n * sizeof(unsigned int));
+ 		goto done;
+ 	}
+-	memset(listening_socks, 0, (cfg->acceptors_cnt + 1) * sizeof(unsigned int));
++	memset(listening_socks, 0, n * sizeof(unsigned int));
+ 	k = 0;
+ 	for(i = 0; i < cfg->acceptors_cnt; i++)
+-		if(create_socket(cfg->acceptors[i].proto, cfg->acceptors[i].port,
+-				   cfg->acceptors[i].bind, cfg->acceptors[i].vrf, &sock)) {
+-			listening_socks[k++] = sock;
+-		}
++		k += create_socket(cfg->acceptors[i].proto, cfg->acceptors[i].port,
++				cfg->acceptors[i].bind, cfg->acceptors[i].vrf,
++				listening_socks + k, ACCEPTOR_MAX_SOCKS);
+ 
+ 
+ 	LM_INFO("Acceptor opened sockets. Entering accept loop ...\n");
+diff --git a/src/modules/cdp/tcp_accept.c b/src/modules/cdp/tcp_accept.c
+index a4af649060..7d84438279 100644
+--- a/src/modules/cdp/tcp_accept.c
++++ b/src/modules/cdp/tcp_accept.c
+@@ -76,20 +76,26 @@ unsigned int *listening_socks =
+ extern int h_errno;
+ 
+ /**
+- * Creates a socket and binds it.
++ * Creates the listening sockets of an acceptor: one for each address it
++ * resolves to. Without an address that is the wildcard of each family,
++ * 0.0.0.0 and ::. When the addresses include IPv4 ones, an IPv6 socket is
++ * made IPv6-only: a dual-stack :: would claim the IPv4 port as well, and
++ * one of the two binds would fail. An IPv6 address alone, such as "::",
++ * keeps the system's default (dual-stack on Linux).
+  * @param listen_port - port to listen to
+- * @param bind_to - IP address to bind to - if empty, will bind to :: (0.0.0.0) (all)
++ * @param bind_to - IP address to bind to - if empty, will bind to :: and 0.0.0.0 (all)
+  * @param vrf - VRF iface name that bind_to is assigned
+- * @param sock - socket to be update with the identifier of the opened one
+- * @returns 1 on success, 0 on error
++ * @param socks - array to be filled with the identifiers of the opened sockets
++ * @param max - room in socks
++ * @returns the number of sockets opened, 0 on error
+  */
+-int create_socket(
+-		str ip_proto, int listen_port, str bind_to, str vrf, unsigned int *sock)
++int create_socket(str ip_proto, int listen_port, str bind_to, str vrf,
++		unsigned int *socks, int max)
+ {
+-	unsigned int server_sock = -1;
++	int server_sock = -1;
+ 	struct addrinfo *ainfo = 0, *res = 0, hints;
+ 	char buf[256], host[256], serv[256];
+-	int error = 0;
++	int error = 0, cnt = 0, has_ipv4 = 0;
+ 	unsigned int option;
+ 
+ 	memset(&hints, 0, sizeof(hints));
+@@ -121,9 +127,12 @@ int create_socket(
+ 		}
+ 	}
+ 
+-	LM_DBG("create_sockets: create socket and bind for IPv4...\n");
++	for(ainfo = res; ainfo; ainfo = ainfo->ai_next)
++		if(ainfo->ai_family == AF_INET)
++			has_ipv4 = 1;
+ 
+-	for(ainfo = res; ainfo; ainfo = ainfo->ai_next) {
++	for(ainfo = res; ainfo && cnt < max; ainfo = ainfo->ai_next) {
++		host[0] = serv[0] = 0;
+ 		if(getnameinfo(ainfo->ai_addr, ainfo->ai_addrlen, host, 256, serv, 256,
+ 				   NI_NUMERICHOST | NI_NUMERICSERV)
+ 				== 0) {
+@@ -137,7 +146,7 @@ int create_socket(
+ 			LM_ERR("error creating server socket on %s port %s proto %.*s > "
+ 				   "%s\n",
+ 					host, serv, STR_FMT_VAL(&ip_proto, "tcp"), strerror(errno));
+-			goto error;
++			continue;
+ 		}
+ 		option = 1;
+ 		if(setsockopt(server_sock, SOL_SOCKET, SO_REUSEADDR, &option,
+@@ -145,6 +154,12 @@ int create_socket(
+ 				< 0) {
+ 			LM_WARN("failed to set SO_REUSEADDR option for server socket\n");
+ 		}
++		if(ainfo->ai_family == AF_INET6 && has_ipv4
++				&& setsockopt(server_sock, IPPROTO_IPV6, IPV6_V6ONLY, &option,
++						   sizeof(option))
++						   < 0) {
++			LM_WARN("failed to set IPV6_V6ONLY option for server socket\n");
++		}
+ 
+ 		if(vrf.s != NULL && vrf.len > 0) {
+ #ifdef __OS_linux
+@@ -165,29 +180,32 @@ int create_socket(
+ 			LM_ERR("error binding on %s port %s proto %.*s vrf %.*s > %s\n",
+ 					host, serv, STR_FMT_VAL(&ip_proto, "tcp"), STR_FMT(&vrf),
+ 					strerror(errno));
+-			goto error;
++			close(server_sock);
++			continue;
+ 		}
+ 
+ 		if(listen(server_sock, 5) == -1) {
+ 			LM_ERR("error listening on %s port %s > %s\n", host, serv,
+ 					strerror(errno));
+-			goto error;
++			close(server_sock);
++			continue;
+ 		}
+ 
+-		*sock = server_sock;
++		socks[cnt++] = server_sock;
+ 
+ 		LM_WARN("Successful socket open/bind/listen on %s port %s proto %.*s "
+ 				"vrf %.*s\n",
+ 				host, serv, STR_FMT_VAL(&ip_proto, "tcp"), STR_FMT(&vrf));
+ 	}
++	if(ainfo)
++		LM_WARN("only the first %d addresses of %.*s are listened on\n", max,
++				bind_to.len, bind_to.s);
+ 	if(res)
+ 		freeaddrinfo(res);
+-	return 1;
++	return cnt;
+ error:
+ 	if(res)
+ 		freeaddrinfo(res);
+-	if(server_sock != -1)
+-		close(server_sock);
+ 	return 0;
+ }
+ 
+diff --git a/src/modules/cdp/tcp_accept.h b/src/modules/cdp/tcp_accept.h
+index ab68e166e7..5fe2b65edc 100644
+--- a/src/modules/cdp/tcp_accept.h
++++ b/src/modules/cdp/tcp_accept.h
+@@ -48,8 +48,11 @@
+ 
+ extern unsigned int debug_heavy;
+ 
++/** most sockets an acceptor opens: one per address its bind resolves to */
++#define ACCEPTOR_MAX_SOCKS 8
++
+ int create_socket(str ip_proto, int listen_port, str bind_to, str vrf,
+-		unsigned int *sock);
++		unsigned int *socks, int max);
+ 
+ void accept_loop();
+ 

@@ -19,6 +19,7 @@ jobs:
         - cgr-engine
         - grafonnet
         - bird
+        - x3
     steps:
     - uses: actions/checkout@v7
     - name: Build
@@ -62,7 +63,14 @@ jobs:
     - name: Test
       run: docker compose --profile test --profile debug up --detach test
     - name: Wait
+      id: wait
       run: docker compose --profile test --profile debug wait test
+    - name: Summary
+      run: >
+        docker compose --profile test --profile debug logs --no-log-prefix --no-color test
+        | .github/summary.py "Compose test" "${{ steps.wait.outcome }}"
+        >> "$GITHUB_STEP_SUMMARY"
+      if: always()
     - name: Check
       run: docker compose --profile test --profile debug ps --all
       if: always()

@@ -1,0 +1,319 @@
+From f163c7af64e666522c9ee594b68de85a02848988 Mon Sep 17 00:00:00 2001
+From: Lyubomir Yatanski <lyubomir.yatanski@flolive.net>
+Date: Thu, 10 Dec 2026 13:34:10 +0000
+Subject: [PATCH] ims_ipsec_pcscf: promote an offer made to another contact of
+ the UE
+
+A UE that registers again with the client port it is still registered
+from - a phone that restarts its IMS stack - sends its unprotected
+REGISTER from another port, and the 401 offers the new tunnel to that
+contact. The protected REGISTER then finds the contact registered from
+the client port, which holds no offer: save_pending() stores a copy of it
+only on a contact it inserts. ipsec_promote() promoted nothing, and the
+P-CSCF kept sending to the UE over the tunnel it no longer has.
+
+ipsec_promote() now takes the REGISTER. When the contact holds no offer,
+the REGISTER names it: the UE's half in Security-Client, the P-CSCF's in
+Security-Verify. The contact takes it over from the one the 401 went to,
+as for a UE that moved to a new client port, and the registered tunnel
+it replaces is removed. ipsec_create() does the same for a REGISTER over
+such an offer that is challenged again.
+
+Fixes #5121
+---
+ src/modules/ims_ipsec_pcscf/cmd.c       | 101 ++++++++++++++++++++----
+ src/modules/ims_ipsec_pcscf/cmd.h       |   6 +-
+ src/modules/ims_ipsec_pcscf/sec_agree.c |  45 +++++++----
+ src/modules/ims_ipsec_pcscf/sec_agree.h |   9 +++
+ src/modules/ims_registrar_pcscf/save.c  |   3 +-
+ 5 files changed, 127 insertions(+), 37 deletions(-)
+
+diff --git a/src/modules/ims_ipsec_pcscf/cmd.c b/src/modules/ims_ipsec_pcscf/cmd.c
+index e7786a5416..03723439fd 100644
+--- a/src/modules/ims_ipsec_pcscf/cmd.c
++++ b/src/modules/ims_ipsec_pcscf/cmd.c
+@@ -1147,7 +1147,7 @@ static int defer_ipsec_tunnel(tm_cell_t *t, udomain_t *d, pcontact_info_t *ci,
+ }
+ 
+ static int promote_offer(
+-		udomain_t *d, pcontact_t *c, struct receive_info *rcv, int registered);
++		udomain_t *d, pcontact_t *c, struct sip_msg *req, int registered);
+ 
+ int ipsec_create(struct sip_msg *m, udomain_t *d, int _cflags)
+ {
+@@ -1216,7 +1216,7 @@ int ipsec_create(struct sip_msg *m, udomain_t *d, int _cflags)
+ 	// RES, or a 200 that did not promote it - proves the UE has it, and the
+ 	// 401 to it has to go back over it: make it the registered tunnel now, as
+ 	// the 200 would have, instead of replacing it as an offer never taken up.
+-	if(pend && promote_offer(d, pcontact, &req->rcv, 0)) {
++	if(promote_offer(d, pcontact, req, 0)) {
+ 		// pend may have been taken over from another contact
+ 		est = contact_tunnel(pcontact->security);
+ 		// the tunnel it replaced, if removing it failed
+@@ -1529,10 +1529,61 @@ static void take_over_offer(udomain_t *d, pcontact_t *c, pcontact_t *x)
+ 	free_security_t(copy);
+ }
+ 
++/*
++ * The contact other than c that holds the offer req came in over, when c holds
++ * none: the UE registers over it from a client port it is still registered
++ * from, so the REGISTER finds the contact registered from there, which the 401
++ * did not go to. save_pending() stores no copy of the offer on a contact that
++ * exists, so it is told by the REGISTER itself: the UE's half from its
++ * Security-Client, the P-CSCF's from its Security-Verify, which mirrors the
++ * Security-Server of the 401 - what that copy would have held. NULL when req
++ * names no such offer, or one that shares kernel state with est (see
++ * tunnels_collide()): it was installed beside no registered tunnel, and
++ * removing est would take its state with it.
++ */
++static pcontact_t *contact_offering(
++		udomain_t *d, pcontact_t *c, struct sip_msg *req, ipsec_t *est)
++{
++	security_t *named = NULL;
++	security_t *verify = NULL;
++	pcontact_t *x = NULL;
++	ipsec_t *s;
++
++	if((verify = cscf_get_security_verify(req)) == NULL
++			|| (named = cscf_get_security(req)) == NULL) {
++		goto done;
++	}
++	s = named->data.ipsec;
++	s->spi_pc = verify->data.ipsec->spi_uc;
++	s->spi_ps = verify->data.ipsec->spi_us;
++	s->port_pc = verify->data.ipsec->port_uc;
++	s->port_ps = verify->data.ipsec->port_us;
++	// a REGISTER over est, a refresh, names est
++	if(!contact_tunnel(named) || (est && same_spi_pair(est, s))
++			|| !came_over_tunnel(s, &req->rcv)) {
++		goto done;
++	}
++	if((x = offering_contact(d, c, s)) != NULL && est
++			&& tunnels_collide(est, s)) {
++		LM_WARN("contact [%.*s]: the offer (spi_pc %u, spi_ps %u) of the "
++				"contact received from port %u shares state with the tunnel "
++				"(spi_pc %u, spi_ps %u) registered from port %u, not taking it "
++				"over\n",
++				c->aor.len, c->aor.s, s->spi_pc, s->spi_ps, x->received_port,
++				est->spi_pc, est->spi_ps, c->received_port);
++		x = NULL;
++	}
++
++done:
++	free_security_t(named);
++	free_security_t(verify);
++	return x;
++}
++
+ /*
+  * Make the offered tunnel the registered one, as ipsec_promote() describes.
+- * registered: the REGISTER has been answered 200, rather than challenged
+- * again, so the UE is registered from c from now on.
++ * req: the REGISTER. registered: it has been answered 200, rather than
++ * challenged again, so the UE is registered from c from now on.
+  *
+  * A UE that moves to a new client port with the offer, as TS 33.203 has it,
+  * registers over it from a contact of its own: contacts are told apart by
+@@ -1544,32 +1595,48 @@ static void take_over_offer(udomain_t *d, pcontact_t *c, pcontact_t *x)
+  * tunnel, until c is: the 200 deletes it (drop_superseded_contact()) - or,
+  * after a REGISTER challenged again, the 200 to the next one, which finds it
+  * by the owner of the tunnel c took over.
++ *
++ * A UE that keeps its client port registers over the offer from a contact of
++ * its own too, when the 401 went to another one - the contact of its
++ * unprotected REGISTER, which came from a port of its own - while it is still
++ * registered from that client port: a UE that restarts, say. The REGISTER
++ * then finds the contact it is registered from, which holds no offer, and c
++ * takes the offer over in the same way (contact_offering()).
+  */
+ static int promote_offer(
+-		udomain_t *d, pcontact_t *c, struct receive_info *rcv, int registered)
++		udomain_t *d, pcontact_t *c, struct sip_msg *req, int registered)
+ {
++	struct receive_info *rcv = req ? &req->rcv : NULL;
+ 	ipsec_t *pend = contact_tunnel(c->security_temp);
+ 	ipsec_t *est = contact_tunnel(c->security);
+-	pcontact_t *x;
++	pcontact_t *x = NULL;
+ 	security_t *old_sec;
+ 	ip_addr_t ue_addr;
+ 	uint16_t port;
+ 
+-	// a deferred offer is not installed, so cannot have been registered over
+-	if(!pend || tunnel_deferred(est, pend) || !rcv) {
++	if(!rcv || str2ipxbuf(&c->received_host, &ue_addr) < 0
++			|| !ip_addr_cmp(&ue_addr, &rcv->src_ip)) {
+ 		return 0;
+ 	}
+-	if(!came_over_tunnel(pend, rcv)
+-			|| str2ipxbuf(&c->received_host, &ue_addr) < 0
+-			|| !ip_addr_cmp(&ue_addr, &rcv->src_ip)) {
++	if(!pend) {
++		if((x = contact_offering(d, c, req, est)) == NULL) {
++			return 0;
++		}
++	} else if(tunnel_deferred(est, pend)) {
++		// a deferred offer is not installed, so cannot have been registered
++		// over
++		return 0;
++	} else if(!came_over_tunnel(pend, rcv)) {
+ 		LM_DBG("contact [%.*s]: REGISTER from port %u to %u did not come over "
+ 			   "the offered tunnel (%u to %u)\n",
+ 				c->aor.len, c->aor.s, rcv->src_port, rcv->dst_port,
+ 				pend->port_uc, pend->port_ps);
+ 		return 0;
++	} else {
++		x = offering_contact(d, c, pend);
+ 	}
+ 
+-	if((x = offering_contact(d, c, pend)) != NULL) {
++	if(x != NULL) {
+ 		take_over_offer(d, c, x);
+ 		pend = contact_tunnel(c->security_temp);
+ 		if(registered) {
+@@ -1621,13 +1688,17 @@ static int promote_offer(
+  * proves the UE has it: a 200 to one sent over the registered tunnel (a
+  * refresh that was not challenged), or to another contact's, changes nothing.
+  * The registered tunnel it replaces is removed. See promote_offer() for a UE
+- * that moved to a new client port.
++ * that moved to a new client port, or that registers over the offer from one
++ * it is still registered from.
++ *
++ * req is the REGISTER: the request of the transaction, with the address it
++ * came from and its sec-agree header fields.
+  *
+  * \return 1 if the tunnel was promoted, 0 if there was nothing to promote
+  */
+-int ipsec_promote(udomain_t *d, pcontact_t *c, struct receive_info *rcv)
++int ipsec_promote(udomain_t *d, pcontact_t *c, struct sip_msg *req)
+ {
+-	return promote_offer(d, c, rcv, 1);
++	return promote_offer(d, c, req, 1);
+ }
+ 
+ /**
+diff --git a/src/modules/ims_ipsec_pcscf/cmd.h b/src/modules/ims_ipsec_pcscf/cmd.h
+index f32d242b77..4fc5a23f34 100644
+--- a/src/modules/ims_ipsec_pcscf/cmd.h
++++ b/src/modules/ims_ipsec_pcscf/cmd.h
+@@ -51,9 +51,9 @@
+ 
+ typedef void (*contact_expired_t)(pcontact_t *c, int type, void *param);
+ typedef int (*reconfig_tunnels_t)();
+-struct receive_info;
++struct sip_msg;
+ typedef int (*promote_tunnel_t)(
+-		udomain_t *d, pcontact_t *c, struct receive_info *rcv);
++		udomain_t *d, pcontact_t *c, struct sip_msg *req);
+ 
+ /*! ipsec pcscf API export structure */
+ typedef struct ipsec_pcscf_api
+@@ -77,7 +77,7 @@ int ipsec_cleanall();
+ int ipsec_restore_tunnels();
+ int ipsec_reconfig();
+ void ipsec_on_expire(pcontact_t *c, int type, void *param);
+-int ipsec_promote(udomain_t *d, pcontact_t *c, struct receive_info *rcv);
++int ipsec_promote(udomain_t *d, pcontact_t *c, struct sip_msg *req);
+ int ipsec_destroy_by_contact(
+ 		udomain_t *_d, str *uri, str *received_host, int received_port);
+ 
+diff --git a/src/modules/ims_ipsec_pcscf/sec_agree.c b/src/modules/ims_ipsec_pcscf/sec_agree.c
+index 2d4aeddb0c..0523180467 100644
+--- a/src/modules/ims_ipsec_pcscf/sec_agree.c
++++ b/src/modules/ims_ipsec_pcscf/sec_agree.c
+@@ -330,13 +330,10 @@ cleanup:
+ }
+ 
+ static str s_security_client = {"Security-Client", 15};
+-/**
+- * Looks for the Security-Client header
+- * @param msg - the sip message
+- * @param params - ptr to struct sec_agree_params, where parsed values will be saved
+- * @returns 0 on success, error code on failure
+- */
+-security_t *cscf_get_security(struct sip_msg *msg)
++static str s_security_verify = {"Security-Verify", 15};
++
++// The first header field named name, parsed
++static security_t *get_sec_agree(struct sip_msg *msg, str *name)
+ {
+ 	struct hdr_field *h = NULL;
+ 
+@@ -347,19 +344,33 @@ security_t *cscf_get_security(struct sip_msg *msg)
+ 		return NULL;
+ 	}
+ 
+-	h = msg->headers;
+-	while(h) {
+-		if(h->name.len == s_security_client.len
+-				&& strncasecmp(h->name.s, s_security_client.s,
+-						   s_security_client.len)
+-						   == 0) {
++	for(h = msg->headers; h; h = h->next) {
++		if(h->name.len == name->len
++				&& strncasecmp(h->name.s, name->s, name->len) == 0) {
+ 			return parse_sec_agree(h);
+ 		}
+-
+-		h = h->next;
+ 	}
+ 
+-	LM_INFO("No security parameters found\n");
+-
+ 	return NULL;
+ }
++
++/**
++ * Looks for the Security-Client header
++ * @param msg - the sip message
++ * @param params - ptr to struct sec_agree_params, where parsed values will be saved
++ * @returns 0 on success, error code on failure
++ */
++security_t *cscf_get_security(struct sip_msg *msg)
++{
++	security_t *s = get_sec_agree(msg, &s_security_client);
++
++	if(!s) {
++		LM_INFO("No security parameters found\n");
++	}
++	return s;
++}
++
++security_t *cscf_get_security_verify(struct sip_msg *msg)
++{
++	return get_sec_agree(msg, &s_security_verify);
++}
+diff --git a/src/modules/ims_ipsec_pcscf/sec_agree.h b/src/modules/ims_ipsec_pcscf/sec_agree.h
+index f78bff3138..108b4e53ab 100644
+--- a/src/modules/ims_ipsec_pcscf/sec_agree.h
++++ b/src/modules/ims_ipsec_pcscf/sec_agree.h
+@@ -34,6 +34,15 @@
+  */
+ security_t *cscf_get_security(struct sip_msg *msg);
+ 
++/**
++ * Looks for the Security-Verify header. It mirrors the Security-Server of
++ * the P-CSCF, so what the result holds as the UE's SPIs and ports (spi_uc,
++ * spi_us, port_uc, port_us) are the P-CSCF's: spi-c, spi-s, port-c, port-s.
++ * @param msg - the sip message
++ * @returns the parsed header, to free with free_security_t(), or NULL
++ */
++security_t *cscf_get_security_verify(struct sip_msg *msg);
++
+ /**
+  * Free a security_t allocated by cscf_get_security(), or one a contact holds.
+  * Safe to call with NULL. Mirrors free_security() in
+diff --git a/src/modules/ims_registrar_pcscf/save.c b/src/modules/ims_registrar_pcscf/save.c
+index 98acf96464..e4ecd5a0bc 100644
+--- a/src/modules/ims_registrar_pcscf/save.c
++++ b/src/modules/ims_registrar_pcscf/save.c
+@@ -325,8 +325,7 @@ static inline int update_contacts(struct sip_msg *req, struct sip_msg *rpl,
+ 							// offered makes it the one the UE is registered
+ 							// over, and retires the one it replaces
+ 							if(ipsec_pcscf.ipsec_promote != NULL) {
+-								ipsec_pcscf.ipsec_promote(
+-										_d, pcontact, &req->rcv);
++								ipsec_pcscf.ipsec_promote(_d, pcontact, req);
+ 							}
+ 
+ 							// After successful registration try to unregister all callbacks for pending contacts related to this contact.

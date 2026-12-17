@@ -1,0 +1,206 @@
+Relay a Diameter request from the cfg in ims_diameter_server: diameter_relay().
+
+event_route[diameter:request] could only answer a request itself, from the
+JSON in $diameter_response, or send a new request with diameter_request().
+A new request is not a relayed one: it has a new Session-Id, End-to-End
+Identifier and Origin-Host, the answer to it cannot be returned to the
+original requester (diameter_request_async()'s answer has no request to go
+back to, and the synchronous one blocks a cdp worker for the round trip), and
+the JSON conversion loses AVPs (binary data stops at the first NUL, Integer64
+keeps 32 bits, an Address is not decoded).
+
+diameter_relay([peer]) hands the request to cdp's AAARelayRequest(), which
+sends it on as received and returns the answer unchanged, so the cfg only
+decides where a request goes. Called from event_route[diameter:request]
+only. The request is then answered by cdp, and $diameter_response is not
+used.
+
+diff --git a/src/modules/ims_diameter_server/doc/ims_diameter_server.xml b/src/modules/ims_diameter_server/doc/ims_diameter_server.xml
+index b28b15afd9..c5039b5ec5 100644
+--- a/src/modules/ims_diameter_server/doc/ims_diameter_server.xml
++++ b/src/modules/ims_diameter_server/doc/ims_diameter_server.xml
+@@ -230,6 +230,64 @@ diameter_request("16777216", "300", "{ some json }");
+ 		<para>The meaning of the parameters are identical to the diameter_request function.</para>
+ 		<para>This function is only available, if the diameter:response event-route is defined.</para>
+ 	</section>
++	<section id="ims_diameter_server.f.diameter_relay">
++		<title>
++		<function moreinfo="none">diameter_relay([peer])</function>
++		</title>
++		<para>
++		Relays the request being processed to the next hop, as a Diameter
++		relay agent (RFC 6733, section 6.1.9) does. The request goes on
++		unchanged but for a Route-Record AVP, which names the peer it came
++		from, and the Hop-by-Hop Identifier of the next connection. Its
++		answer goes back to that peer unchanged but for the Hop-by-Hop
++		Identifier. Neither is converted to JSON, so every application and
++		AVP passes, and $diameter_response is not used.
++		</para>
++		<para>
++		The request is answered with a protocol error, and the function
++		returns false, when it has already been through this node
++		(DIAMETER_LOOP_DETECTED, 3005, returns -2), or when there is no
++		connected next hop, the next hop would be the peer the request came
++		from, or no answer comes within the TransactionTimeout of the CDP
++		configuration (DIAMETER_UNABLE_TO_DELIVER, 3002; -3 when known at
++		once). A request without the 'P' bit is not relayed, and nor is one
++		the function fails on: it returns -1, and the request is answered
++		as if diameter_relay() had not been called.
++		</para>
++		<para>
++		To relay requests of any application, the CDP configuration
++		advertises the Relay application:
++		<emphasis>&lt;Auth id="4294967295" vendor="0"/&gt;</emphasis>.
++		</para>
++		<para>Meaning of the parameters is as follows:</para>
++		<itemizedlist>
++		<listitem>
++			<para>
++			<emphasis>peer</emphasis> - the FQDN of the next hop (optional).
++			Without it, the CDP routing table picks one, from the
++			Destination-Host, the Destination-Realm and the application of
++			the request.
++			</para>
++		</listitem>
++		</itemizedlist>
++		<para>
++		This function can be used from event_route[diameter:request] only.
++		</para>
++		<example>
++		<title><function>diameter_relay</function> usage</title>
++		<programlisting format="linespecific">
++...
++event_route[diameter:request] {
++	if($diameter_application == 16777236) {
++		diameter_relay("pcrf.example.org");
++	} else {
++		diameter_relay();
++	}
++}
++...
++		</programlisting>
++		</example>
++	</section>
+ 	</section>
+         <section id="ims_diameter_server.ex.pv">
+         <title>Exported Pseudo Variables</title>
+diff --git a/src/modules/ims_diameter_server/ims_diameter_server.c b/src/modules/ims_diameter_server/ims_diameter_server.c
+index b4cfd53cc2..439f6d99f3 100644
+--- a/src/modules/ims_diameter_server/ims_diameter_server.c
++++ b/src/modules/ims_diameter_server/ims_diameter_server.c
+@@ -23,6 +23,7 @@
+ 
+ #include "../../core/sr_module.h"
+ #include "../../core/route.h"
++#include "../../core/mod_fix.h"
+ #include "../cdp/cdp_load.h"
+ #include "../cdp_avp/cdp_avp_mod.h"
+ #include "ims_diameter_server.h"
+@@ -55,6 +56,10 @@ int *callback_singleton; /*< Callback singleton */
+ int event_route_diameter = 0;
+ int event_route_diameter_response = 0;
+ 
++/* set while event_route[diameter:request] runs, the only place where the
++ * request can be relayed */
++static int in_request_route = 0;
++
+ static int diameter_request(struct sip_msg *msg, char *peer, char *appid,
+ 		char *commandcode, char *message, int async);
+ static int w_diameter_request(
+@@ -73,6 +78,10 @@ static int ki_diameter_request_peer(struct sip_msg *msg, str *peer, int appid,
+ static int ki_diameter_request_peer_async(struct sip_msg *msg, str *peer,
+ 		int appid, int commandcode, str *message);
+ 
++static int w_diameter_relay(struct sip_msg *msg, char *peer, char *p2);
++static int ki_diameter_relay(struct sip_msg *msg);
++static int ki_diameter_relay_peer(struct sip_msg *msg, str *peer);
++
+ /* clang-format off */
+ static cmd_export_t cmds[] = {
+ 	{"diameter_request", (cmd_function)w_diameter_request, 3,
+@@ -83,6 +92,10 @@ static cmd_export_t cmds[] = {
+ 			fixup_var_pve_str_12, fixup_free_fparam_all, ANY_ROUTE},
+ 	{"diameter_request_async", (cmd_function)w_diameter_request_peer_async,
+ 			4, fixup_var_pve_str_12, fixup_free_fparam_all, ANY_ROUTE},
++	{"diameter_relay", (cmd_function)w_diameter_relay, 0, 0, 0,
++			ANY_ROUTE},
++	{"diameter_relay", (cmd_function)w_diameter_relay, 1, fixup_spve_null,
++			fixup_free_spve_null, ANY_ROUTE},
+ 	{0, 0, 0, 0, 0, 0}
+ };
+ 
+@@ -223,11 +236,19 @@ AAAMessage *callback_cdp_request(AAAMessage *request_in, void *param)
+ 		responsejson.s = 0;
+ 		responsejson.len = 0;
+ 
++		in_request_route = 1;
+ 		run_top_route(event_rt.rlist[event_route_diameter], fmsg, &ctx);
++		in_request_route = 0;
+ 
+ 		set_route_type(backup_rt);
+ 		LM_DBG("Processed Event-Route!\n");
+ 
++		if(request_in->answered) {
++			/* diameter_relay() took it: the answer comes from the next hop,
++			 * or cdp sent a protocol error already */
++			cdpb.AAAFreeMessage(&response);
++			return 0;
++		}
+ 		if(addAVPsfromJSON(response, NULL)) {
+ 			return response;
+ 		} else {
+@@ -297,6 +318,39 @@ error:
+ 		cdpb.AAAFreeMessage(&response);
+ }
+ 
++/**
++ * Relays the request of event_route[diameter:request] to the next hop: the
++ * named peer, or the one cdp's routing table picks. The answer goes back to
++ * the requester as the next hop sent it; $diameter_response is not used.
++ * @returns 1 if relayed, -2 if answered with DIAMETER_LOOP_DETECTED, -3 if
++ * answered with DIAMETER_UNABLE_TO_DELIVER, -1 on error (not answered)
++ */
++static int ki_diameter_relay_peer(struct sip_msg *msg, str *peer)
++{
++	if(!in_request_route || !request) {
++		LM_ERR("diameter_relay() works in event_route[diameter:request] "
++			   "only\n");
++		return -1;
++	}
++	return cdpb.AAARelayRequest(request, peer);
++}
++
++static int ki_diameter_relay(struct sip_msg *msg)
++{
++	return ki_diameter_relay_peer(msg, NULL);
++}
++
++static int w_diameter_relay(struct sip_msg *msg, char *peer, char *p2)
++{
++	str s_peer = STR_NULL;
++
++	if(peer && get_str_fparam(&s_peer, msg, (fparam_t *)peer) < 0) {
++		LM_ERR("failed to get the peer\n");
++		return -1;
++	}
++	return ki_diameter_relay_peer(msg, &s_peer);
++}
++
+ int ki_diameter_request_peer(struct sip_msg *msg, str *s_peer, int i_appid,
+ 		int i_commandcode, str *s_message)
+ {
+@@ -437,6 +491,14 @@ static sr_kemi_t ims_diameter_server_kemi_exports[] = {
+ 				SR_KEMIP_INT, ki_diameter_request_peer_async,
+ 				{SR_KEMIP_STR, SR_KEMIP_INT, SR_KEMIP_INT, SR_KEMIP_STR,
+ 						SR_KEMIP_NONE, SR_KEMIP_NONE}},
++		{str_init("ims_diameter_server"), str_init("diameter_relay"),
++				SR_KEMIP_INT, ki_diameter_relay,
++				{SR_KEMIP_NONE, SR_KEMIP_NONE, SR_KEMIP_NONE, SR_KEMIP_NONE,
++						SR_KEMIP_NONE, SR_KEMIP_NONE}},
++		{str_init("ims_diameter_server"), str_init("diameter_relay_peer"),
++				SR_KEMIP_INT, ki_diameter_relay_peer,
++				{SR_KEMIP_STR, SR_KEMIP_NONE, SR_KEMIP_NONE, SR_KEMIP_NONE,
++						SR_KEMIP_NONE, SR_KEMIP_NONE}},
+ 
+ 		{{0, 0}, {0, 0}, 0, NULL, {0, 0, 0, 0, 0, 0}}};
+ 

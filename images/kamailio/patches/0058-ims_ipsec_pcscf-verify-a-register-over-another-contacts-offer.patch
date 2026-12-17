@@ -1,0 +1,73 @@
+Find the contact a REGISTER came over the offer of by the offer's SPIs.
+
+ipsec_verify() (0019) looks for the contact a request came in over a tunnel
+of by the address it came from, then by its Via. A REGISTER over the offer
+of a 401 can come from a client port that the contact the 401 went to
+neither came from nor names: that contact is the one of the UE's
+unprotected REGISTER, which came from a port of its own. This happens when
+the UE moves to a new client port, as TS 33.203 has it, or when its
+unprotected REGISTER names the port it leaves from. The REGISTER was then
+refused with "403 Forbidden - Not over a security association", and the
+UE could not register at all.
+
+Look for the contact by the SPIs the Security-Verify mirrors last: the
+generator records the contact an offer was made to as the owner of its pair
+(spi_get_owner()), and 0057 does the same in ipsec_promote(). Needs 0057 for
+cscf_get_security_verify().
+
+diff --git a/src/modules/ims_ipsec_pcscf/cmd.c b/src/modules/ims_ipsec_pcscf/cmd.c
+index 03723439fd..8a0cff413f 100644
+--- a/src/modules/ims_ipsec_pcscf/cmd.c
++++ b/src/modules/ims_ipsec_pcscf/cmd.c
+@@ -2339,13 +2339,15 @@ static ipsec_t *tunnel_came_over(pcontact_t *c, struct receive_info *rcv)
+  * Via names the slot; the contact is looked for by the address the message
+  * came from first, which is the client port of the tunnel or the UE's Contact
+  * port, then by the Via, from both ends of the slot each time, as a UE can have
+- * more than one contact there.
++ * more than one contact there, and last by the offer its Security-Verify names.
+  */
+ static pcontact_t *contact_came_over(udomain_t *d, struct sip_msg *m,
+ 		struct via_body *vb, ipsec_t **s)
+ {
+ 	struct pcontact_info ci;
+ 	pcontact_t *c;
++	security_t *verify;
++	uint16_t owner = 0;
+ 	char srcip[50];
+ 	int search, reverse;
+ 
+@@ -2373,6 +2375,34 @@ static pcontact_t *contact_came_over(udomain_t *d, struct sip_msg *m,
+ 			}
+ 		}
+ 	}
++
++	// A REGISTER over the offer of a 401 that went to the contact of the UE's
++	// unprotected REGISTER, which came from a port of its own, from a client
++	// port that contact neither came from nor names: a UE that moves to a new
++	// one, or one that keeps the client port it is registered from (see
++	// contact_offering()). The SPIs of the offer, which its Security-Verify
++	// mirrors, name that contact: the owner of the pair (spi_get_owner()).
++	verify = cscf_get_security_verify(m);
++	if(verify) {
++		owner = spi_get_owner(
++				verify->data.ipsec->spi_uc, verify->data.ipsec->spi_us);
++		free_security_t(verify);
++	}
++	if(!owner) {
++		return NULL;
++	}
++	ci.received_port = owner;
++	for(reverse = 0; reverse <= 1; reverse++) {
++		ci.searchflag = SEARCH_RECEIVED;
++		ci.extra_search_criteria = 0;
++		c = NULL;
++		if(ul.get_pcontact(d, &ci, &c, reverse) != 0 || c == NULL) {
++			continue;
++		}
++		if((*s = tunnel_came_over(c, &m->rcv)) != NULL) {
++			return c;
++		}
++	}
+ 	return NULL;
+ }
+ 

@@ -14,7 +14,7 @@ starts a new Call-ID; the state is also lost on a restart, which does
 the same.
 
 diff --git a/src/modules/ims_isc/ims_isc_mod.c b/src/modules/ims_isc/ims_isc_mod.c
-index 260a63f8cf..02194d0b01 100644
+index eb97004064..f17eadc187 100644
 --- a/src/modules/ims_isc/ims_isc_mod.c
 +++ b/src/modules/ims_isc/ims_isc_mod.c
 @@ -197,6 +197,9 @@ static int mod_init(void)
@@ -28,7 +28,7 @@ index 260a63f8cf..02194d0b01 100644
  
  	return 0;
 diff --git a/src/modules/ims_isc/third_party_reg.c b/src/modules/ims_isc/third_party_reg.c
-index 2bb8d9daff..4ed4516d7b 100644
+index 8bffec1417..8f455e1877 100644
 --- a/src/modules/ims_isc/third_party_reg.c
 +++ b/src/modules/ims_isc/third_party_reg.c
 @@ -47,6 +47,8 @@
@@ -40,7 +40,7 @@ index 2bb8d9daff..4ed4516d7b 100644
  
  extern usrloc_api_t
  		isc_ulb; /*!< Structure containing pointers to usrloc functions*/
-@@ -442,6 +444,105 @@ static str ct_register_resp = {"message/sip", 11};
+@@ -367,6 +369,105 @@ static str ct_register_resp = {"message/sip", 11};
  static str body_s = {"<ims-3gpp version=\"1\"><service-info>", 36};
  static str body_e = {"</service-info></ims-3gpp>", 26};
  
@@ -146,7 +146,7 @@ index 2bb8d9daff..4ed4516d7b 100644
  /**
   * Send a third party registration
   * @param r - the register to send for
-@@ -454,6 +555,8 @@ int r_send_third_party_reg(r_third_party_registration *r, int expires)
+@@ -379,6 +480,8 @@ int r_send_third_party_reg(r_third_party_registration *r, int expires)
  	str h = {0, 0};
  	str b = {0, 0};
  	uac_req_t req;
@@ -155,7 +155,7 @@ index 2bb8d9daff..4ed4516d7b 100644
  
  	LM_DBG("REGISTER to <%.*s>\n", r->req_uri.len, r->req_uri.s);
  
-@@ -607,10 +710,28 @@ int r_send_third_party_reg(r_third_party_registration *r, int expires)
+@@ -532,10 +635,28 @@ int r_send_third_party_reg(r_third_party_registration *r, int expires)
  	set_uac_req(&req, &method, &h, &b, 0,
  			TMCB_RESPONSE_IN | TMCB_ON_FAILURE | TMCB_LOCAL_COMPLETED,
  			r_third_party_reg_response, &(r->req_uri));

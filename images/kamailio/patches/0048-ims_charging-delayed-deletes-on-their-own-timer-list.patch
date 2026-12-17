@@ -21,7 +21,7 @@ remove_ro_timer() unlinks from either list as before, and the timer routine
 takes what expired from both.
 
 diff --git a/src/modules/ims_charging/ro_session_hash.c b/src/modules/ims_charging/ro_session_hash.c
-index 68c35c5..4b75001 100644
+index 68c35c505d..4b75001696 100644
 --- a/src/modules/ims_charging/ro_session_hash.c
 +++ b/src/modules/ims_charging/ro_session_hash.c
 @@ -156,7 +156,7 @@ int put_ro_session_on_wait(struct ro_session *session)
@@ -34,7 +34,7 @@ index 68c35c5..4b75001 100644
  				"deletion\n",
  				session, STR_FMT(&session->ro_session_id));
 diff --git a/src/modules/ims_charging/ro_timer.c b/src/modules/ims_charging/ro_timer.c
-index 0944e9a..fd1ba77 100644
+index 0944e9a394..fd1ba77ee3 100644
 --- a/src/modules/ims_charging/ro_timer.c
 +++ b/src/modules/ims_charging/ro_timer.c
 @@ -48,6 +48,7 @@ int init_ro_timer(ro_timer_handler hdl)
@@ -219,7 +219,7 @@ index 0944e9a..fd1ba77 100644
  
  	lock_release(roi_timer->lock);
 diff --git a/src/modules/ims_charging/ro_timer.h b/src/modules/ims_charging/ro_timer.h
-index 1a04fff..a2790d0 100644
+index 1a04fffa27..a2790d0428 100644
 --- a/src/modules/ims_charging/ro_timer.h
 +++ b/src/modules/ims_charging/ro_timer.h
 @@ -25,6 +25,7 @@ struct ro_tl

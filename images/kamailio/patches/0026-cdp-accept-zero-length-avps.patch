@@ -27,10 +27,10 @@ dropped. Such an answer, or a request on a peer that is not open, is
 dropped and logged.
 
 diff --git a/src/modules/cdp/diameter_api.h b/src/modules/cdp/diameter_api.h
-index 12a9aea63b..710ed4869c 100644
+index 0b6b1588f5..5c6bad0dbd 100644
 --- a/src/modules/cdp/diameter_api.h
 +++ b/src/modules/cdp/diameter_api.h
-@@ -99,6 +99,9 @@ typedef AAA_AVP *(*AAACreateAVP_f)(AAA_AVPCode code, AAA_AVPFlag flags,
+@@ -101,6 +101,9 @@ typedef AAA_AVP *(*AAACreateAVP_f)(AAA_AVPCode code, AAA_AVPFlag flags,
  		AAAVendorId vendorId, char *data, size_t length,
  		AVPDataStatus data_status);
  
@@ -41,7 +41,7 @@ index 12a9aea63b..710ed4869c 100644
  
  AAAReturnCode AAAAddAVPToMessage(
 diff --git a/src/modules/cdp/diameter_avp.c b/src/modules/cdp/diameter_avp.c
-index 25341863cc..a65e15267d 100644
+index 72506fbb46..65767d4a2e 100644
 --- a/src/modules/cdp/diameter_avp.c
 +++ b/src/modules/cdp/diameter_avp.c
 @@ -49,6 +49,7 @@
@@ -112,7 +112,7 @@ index 25341863cc..a65e15267d 100644
  
  	/* allocated a new AVP struct */
  	avp = 0;
-@@ -524,7 +560,7 @@ AAA_AVP *AAACloneAVP(AAA_AVP *avp, unsigned char clone_data)
+@@ -526,7 +562,7 @@ AAA_AVP *AAACloneAVP(AAA_AVP *avp, unsigned char clone_data)
  {
  	AAA_AVP *n_avp;
  
@@ -121,7 +121,7 @@ index 25341863cc..a65e15267d 100644
  		goto error;
  
  	/* clone the avp structure */
-@@ -536,7 +572,7 @@ AAA_AVP *AAACloneAVP(AAA_AVP *avp, unsigned char clone_data)
+@@ -538,7 +574,7 @@ AAA_AVP *AAACloneAVP(AAA_AVP *avp, unsigned char clone_data)
  	memcpy(n_avp, avp, sizeof(AAA_AVP));
  	n_avp->next = n_avp->prev = 0;
  
@@ -130,7 +130,7 @@ index 25341863cc..a65e15267d 100644
  		/* clone the avp data */
  		n_avp->data.s = (char *)shm_malloc(avp->data.len);
  		if(!(n_avp->data.s)) {
-@@ -660,7 +696,7 @@ AAA_AVP_LIST AAAUngroupAVPS(str buf)
+@@ -662,7 +698,7 @@ AAA_AVP_LIST AAAUngroupAVPS(str buf)
  
  	/* start decoding the AVPS */
  	while(ptr < buf.s + buf.len) {
@@ -139,7 +139,7 @@ index 25341863cc..a65e15267d 100644
  			LM_ERR("source buffer to short!! "
  				   "Cannot read the whole AVP header!\n");
  			goto error;
-@@ -681,6 +717,11 @@ AAA_AVP_LIST AAAUngroupAVPS(str buf)
+@@ -683,6 +719,11 @@ AAA_AVP_LIST AAAUngroupAVPS(str buf)
  		/* avp vendor-ID */
  		avp_vendorID = 0;
  		if(avp_flags & AAA_AVP_FLAG_VENDOR_SPECIFIC) {
@@ -151,7 +151,7 @@ index 25341863cc..a65e15267d 100644
  			avp_vendorID = get_4bytes(ptr);
  			ptr += AVP_VENDOR_ID_SIZE;
  		}
-@@ -699,8 +740,8 @@ AAA_AVP_LIST AAAUngroupAVPS(str buf)
+@@ -701,8 +742,8 @@ AAA_AVP_LIST AAAUngroupAVPS(str buf)
  		}
  
  		/* create the AVP */
@@ -162,7 +162,7 @@ index 25341863cc..a65e15267d 100644
  		if(!avp) {
  			LM_ERR("can't create avp for member of list\n");
  			goto error;
-@@ -722,7 +763,9 @@ AAA_AVP_LIST AAAUngroupAVPS(str buf)
+@@ -724,7 +765,9 @@ AAA_AVP_LIST AAAUngroupAVPS(str buf)
  	return lh;
  
  error:
@@ -174,10 +174,10 @@ index 25341863cc..a65e15267d 100644
  }
  
 diff --git a/src/modules/cdp/diameter_msg.c b/src/modules/cdp/diameter_msg.c
-index 4fba36c7cb..569f21784c 100644
+index bdb690dce2..3e8513b473 100644
 --- a/src/modules/cdp/diameter_msg.c
 +++ b/src/modules/cdp/diameter_msg.c
-@@ -539,7 +539,7 @@ AAAMessage *AAATranslateMessage(
+@@ -566,7 +566,7 @@ AAAMessage *AAATranslateMessage(
  
  	/* start decoding the AVPS */
  	while(ptr < source + msg_len) {
@@ -186,7 +186,7 @@ index 4fba36c7cb..569f21784c 100644
  			LM_ERR("source buffer to short!! "
  				   "Cannot read the whole AVP header!\n");
  			goto error;
-@@ -560,6 +560,11 @@ AAAMessage *AAATranslateMessage(
+@@ -587,6 +587,11 @@ AAAMessage *AAATranslateMessage(
  		/* avp vendor-ID */
  		avp_vendorID = 0;
  		if(avp_flags & AAA_AVP_FLAG_VENDOR_SPECIFIC) {
@@ -198,7 +198,7 @@ index 4fba36c7cb..569f21784c 100644
  			avp_vendorID = get_4bytes(ptr);
  			ptr += AVP_VENDOR_ID_SIZE;
  		}
-@@ -578,8 +583,8 @@ AAAMessage *AAATranslateMessage(
+@@ -605,8 +610,8 @@ AAAMessage *AAATranslateMessage(
  		}
  
  		/* create the AVP */

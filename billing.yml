@@ -171,20 +171,20 @@ configs:
                   },
               ],
               // after *cca: what the account can still pay for, up to what
-              // was asked. *cgrep.MaxUsage is keyed by run ID, and with no
-              // chargers there is the one, *primary. (The other agents also
-              // copy the smallest into *vars.MaxUsage; DiameterAgent doesn't.)
+              // was asked. *cgrep.AccountsUsage (MaxUsage before cgrates
+              // 4d4438feb) is keyed by run ID, and with no chargers there is
+              // the one, *primary.
               "*grant": [
                   {
                       "tag": "ResultCode", "path": "*rep.Result-Code",
-                      "filters": ["*lte:~*cgrep.MaxUsage.*primary{*durationSeconds}:0"],
+                      "filters": ["*lte:~*cgrep.AccountsUsage.*primary{*durationSeconds}:0"],
                       "type": "*constant", "value": "4012", "blocker": true,
                   },
                   { "tag": "ResultCode", "path": "*rep.Result-Code", "type": "*constant", "value": "2001" },
                   {
                       "tag": "GrantedUnits",
                       "path": "*rep.Multiple-Services-Credit-Control.Granted-Service-Unit.CC-Time",
-                      "type": "*variable", "value": "~*cgrep.MaxUsage.*primary{*durationSeconds}",
+                      "type": "*variable", "value": "~*cgrep.AccountsUsage.*primary{*durationSeconds}",
                       "mandatory": true,
                   },
               ],

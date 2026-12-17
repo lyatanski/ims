@@ -16,6 +16,9 @@ services:
         condition: service_completed_successfully
       pcrf:
         condition: service_started
+      # p-cscf below is resolved once, at startup
+      pcscf:
+        condition: service_started
 
   cert-smf:
     image: ghcr.io/lyatanski/openssl

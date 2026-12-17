@@ -13,10 +13,10 @@ ENABLED-DOWNLINK, ENABLED or DISABLED. TCP, TCP/MSRP, UDP/DTLS/SCTP and
 the AF signalling flow stay ENABLED.
 
 diff --git a/src/modules/ims_qos/rx_avp.c b/src/modules/ims_qos/rx_avp.c
-index 3dd76d3597..2d3cc5dc2b 100644
+index 25c795363d..fb9e64fe4d 100644
 --- a/src/modules/ims_qos/rx_avp.c
 +++ b/src/modules/ims_qos/rx_avp.c
-@@ -374,6 +374,97 @@ inline static unsigned int sdp_b_value(str *payload, char *subtype)
+@@ -372,6 +372,97 @@ inline static unsigned int sdp_b_value(str *payload, char *subtype)
  	return 0;
  }
  
@@ -114,7 +114,7 @@ index 3dd76d3597..2d3cc5dc2b 100644
  inline int rx_add_media_component_description_avp(AAAMessage *msg, int number,
  		str *media_description, str *ipA, str *portA, str *ipB, str *portB,
  		str *transport, str *req_raw_payload, str *rpl_raw_payload,
-@@ -560,7 +651,9 @@ inline int rx_add_media_component_description_avp(AAAMessage *msg, int number,
+@@ -558,7 +649,9 @@ inline int rx_add_media_component_description_avp(AAAMessage *msg, int number,
  	}
  
  

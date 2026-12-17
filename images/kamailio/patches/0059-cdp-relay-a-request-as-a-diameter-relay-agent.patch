@@ -1,0 +1,397 @@
+Let cdp relay a received request to the next hop, as a Diameter relay agent.
+
+cdp is a Diameter client and server; it had nothing for a node in between.
+A relay (RFC 6733 2.8.2, 6.1.9) passes a request on unchanged but for a
+Route-Record AVP naming the peer it came from and the Hop-by-Hop Identifier
+of the next connection, and passes the answer back the same way.
+
+- AAARelayRequest(req, peer) relays a request from inside a request handler:
+  to the named peer, or to the one the routing table picks. The request is
+  sent as received, so every application and AVP passes. Its answer goes
+  back to the requester, looked up by name since an unknown peer may be gone
+  by then, with the requester's Hop-by-Hop Identifier. A request that has
+  been through this node (a Route-Record or Origin-Host of ours) is answered
+  3005 DIAMETER_LOOP_DETECTED. One with no connected next hop, one whose next
+  hop is the peer it came from, and one with no answer before the
+  transaction timeout are answered 3002 DIAMETER_UNABLE_TO_DELIVER. A
+  request without the 'P' bit is not relayed.
+- A received message's AVPs point into the buffer it was parsed from, and
+  encoding it again replaces that buffer, so the relayed request and answer
+  first take their own copy of every AVP's data.
+- A request handler that relayed the request, or will answer it later, marks
+  it answered; api_callback() now checks that after each handler, so cdp
+  does not answer it as unhandled.
+- The Relay application is common with every other application (RFC 6733
+  2.4), whatever its type: a CER from a relay, which advertises only
+  0xffffffff, got 5010 DIAMETER_NO_COMMON_APPLICATION, and so did any CER
+  sent to a cdp configured as a relay.
+- An application id in the configuration is parsed as unsigned, so the
+  Relay application can be configured as 4294967295.
+
+diff --git a/src/modules/cdp/api_process.c b/src/modules/cdp/api_process.c
+index 822f09f025..9b7d1a7b7b 100644
+--- a/src/modules/cdp/api_process.c
++++ b/src/modules/cdp/api_process.c
+@@ -131,6 +131,10 @@ int api_callback(peer *p, AAAMessage *msg, void *ptr)
+ 			if(h->type == REQUEST_HANDLER) {
+ 				lock_release(handlers_lock);
+ 				rsp = (x.handler.requestHandler)(msg, h->param);
++				/* a handler that relayed the request, or will answer it
++				 * later, marks it answered */
++				if(msg->answered)
++					answered = 1;
+ 				if(rsp && answered) {
+ 					LM_DBG("request %d already answered, dropping the "
+ 						   "handler's answer\n",
+diff --git a/src/modules/cdp/cdp_load.c b/src/modules/cdp/cdp_load.c
+index f5a5d91770..a12d75e5cf 100644
+--- a/src/modules/cdp/cdp_load.c
++++ b/src/modules/cdp/cdp_load.c
+@@ -81,6 +81,7 @@ int load_cdp(struct cdp_binds *cdpb)
+ 
+ 	FIND_EXP(AAASendMessage);
+ 	FIND_EXP(AAASendMessageToPeer);
++	FIND_EXP(AAARelayRequest);
+ 	FIND_EXP(AAASendRecvMessage);
+ 	FIND_EXP(AAASendRecvMessageToPeer);
+ 
+diff --git a/src/modules/cdp/cdp_load.h b/src/modules/cdp/cdp_load.h
+index 3cd665e5fa..1e4797e4e7 100644
+--- a/src/modules/cdp/cdp_load.h
++++ b/src/modules/cdp/cdp_load.h
+@@ -76,6 +76,7 @@ struct cdp_binds
+ 
+ 	AAASendMessage_f AAASendMessage;
+ 	AAASendMessageToPeer_f AAASendMessageToPeer;
++	AAARelayRequest_f AAARelayRequest;
+ 	AAASendRecvMessage_f AAASendRecvMessage;
+ 	AAASendRecvMessageToPeer_f AAASendRecvMessageToPeer;
+ 
+diff --git a/src/modules/cdp/cdp_mod.c b/src/modules/cdp/cdp_mod.c
+index 90f2d8e2e8..09175e723c 100644
+--- a/src/modules/cdp/cdp_mod.c
++++ b/src/modules/cdp/cdp_mod.c
+@@ -104,6 +104,7 @@ static int w_cdp_has_app(sip_msg_t *msg, char *appid, char *param);
+  * <p>
+  * - AAASendMessage() - asynchronously send a message
+  * - AAASendMessageToPeer() - asynchronously send a message to a forced peer
++ * - AAARelayRequest() - relay a received request to the next hop
+  * - AAASendRecvMessage() - synchronously send a message and get the response
+  * - AAASendRecvMessageToPeer() - synchronously send a message and get the response to a forced peer
+  * <p>
+@@ -152,6 +153,7 @@ static cmd_export_t cdp_cmds[] = {
+ 	EXP_FUNC(AAAUngroupAVPS),
+ 	EXP_FUNC(AAASendMessage),
+ 	EXP_FUNC(AAASendMessageToPeer),
++	EXP_FUNC(AAARelayRequest),
+ 	EXP_FUNC(AAASendRecvMessage),
+ 	EXP_FUNC(AAASendRecvMessageToPeer),
+ 	EXP_FUNC(AAAAddRequestHandler),
+diff --git a/src/modules/cdp/configparser.c b/src/modules/cdp/configparser.c
+index 1f3d1394d5..02e69fe078 100644
+--- a/src/modules/cdp/configparser.c
++++ b/src/modules/cdp/configparser.c
+@@ -424,7 +424,10 @@ dp_config *parse_dp_config(xmlDocPtr doc)
+ 				//Application
+ 				xc = xmlGetProp(child, (xmlChar *)"id");
+ 				if(xc) {
+-					x->applications[x->applications_cnt].id = atoi((char *)xc);
++					/* unsigned, so the Relay application, 4294967295, can be
++					 * configured as such */
++					x->applications[x->applications_cnt].id =
++							(int)strtoul((char *)xc, 0, 0);
+ 					xmlFree(xc);
+ 				}
+ 				xc = xmlGetProp(child, (xmlChar *)"vendor");
+diff --git a/src/modules/cdp/diameter_api.h b/src/modules/cdp/diameter_api.h
+index 5c6bad0dbd..03ab5ecda0 100644
+--- a/src/modules/cdp/diameter_api.h
++++ b/src/modules/cdp/diameter_api.h
+@@ -176,6 +176,9 @@ typedef AAAReturnCode (*AAASendMessageToPeer_f)(AAAMessage *message,
+ 		str *peer_id, AAATransactionCallback_f *callback_f,
+ 		void *callback_param);
+ 
++int AAARelayRequest(AAAMessage *req, str *peer_id);
++typedef int (*AAARelayRequest_f)(AAAMessage *req, str *peer_id);
++
+ AAAMessage *AAASendRecvMessage(AAAMessage *msg);
+ typedef AAAMessage *(*AAASendRecvMessage_f)(AAAMessage *msg);
+ 
+diff --git a/src/modules/cdp/diameter_comm.c b/src/modules/cdp/diameter_comm.c
+index e816b7074f..75bd4cb778 100644
+--- a/src/modules/cdp/diameter_comm.c
++++ b/src/modules/cdp/diameter_comm.c
+@@ -373,3 +373,248 @@ out_of_memory:
+ 	AAAFreeMessage(&message);
+ 	return 0;
+ }
++
++/** What a relayed request needs once its answer, or its timeout, comes */
++typedef struct _relay_ctx
++{
++	str in_peer;				 /**< FQDN of the peer it came from */
++	AAAMsgIdentifier hopbyhopId; /**< its Hop-by-Hop id on that connection */
++	str req;					 /**< the request as received */
++} relay_ctx;
++
++/**
++ * Makes every AVP of a received message own its data, so the message no
++ * longer points into the buffer it was parsed from. A received message must
++ * not be encoded again before that: the new buffer would replace the one its
++ * AVPs point into.
++ * @returns 1 on success, 0 on failure
++ */
++static int relay_own_avp_data(AAAMessage *msg)
++{
++	AAA_AVP *avp;
++	char *s;
++
++	for(avp = msg->avpList.head; avp; avp = avp->next) {
++		if(avp->free_it || !avp->data.len)
++			continue;
++		s = shm_malloc(avp->data.len);
++		if(!s) {
++			LOG_NO_MEM("shm", avp->data.len);
++			return 0;
++		}
++		memcpy(s, avp->data.s, avp->data.len);
++		avp->data.s = s;
++		avp->free_it = 1;
++	}
++	if(msg->buf.s) {
++		shm_free(msg->buf.s);
++		msg->buf.s = 0;
++		msg->buf.len = 0;
++	}
++	return 1;
++}
++
++/**
++ * Sends an answer back to the peer the request came from. The peer is looked
++ * up by name: an unknown peer may have been dropped since.
++ */
++static void relay_send_answer(str *fqdn, AAAMessage *ans)
++{
++	peer *p;
++
++	p = get_peer_by_fqdn(fqdn);
++	if(!p) {
++		LM_WARN("peer %.*s is gone, dropping the answer\n", fqdn->len,
++				fqdn->s);
++		AAAFreeMessage(&ans);
++		return;
++	}
++	lock_get(p->lock);
++	if((p->state != I_Open && p->state != R_Open) || !peer_send_msg(p, ans)) {
++		LM_ERR("error sending the answer to peer %.*s\n", fqdn->len, fqdn->s);
++		AAAFreeMessage(&ans);
++	}
++	lock_release(p->lock);
++}
++
++/**
++ * Answers a request with a protocol error, from the request as received.
++ */
++static void relay_send_error(
++		str *fqdn, char *buf, int len, unsigned int result_code)
++{
++	AAAMessage *req, *ans;
++
++	req = AAATranslateMessage((unsigned char *)buf, len, 0);
++	if(!req)
++		return;
++	ans = cdp_create_answer(req, result_code);
++	if(ans) {
++		/* the answer copied what it took from the request */
++		relay_send_answer(fqdn, ans);
++	}
++	AAAFreeMessage(&req);
++}
++
++/**
++ * Transactional callback of a relayed request: the answer goes back to the
++ * peer the request came from, with the request's Hop-by-Hop id there.
++ */
++static void relay_callback(
++		int is_timeout, void *param, AAAMessage *ans, long elapsed_msecs)
++{
++	relay_ctx *ctx = (relay_ctx *)param;
++
++	if(is_timeout || !ans) {
++		LM_WARN("no answer from the next hop for a request from %.*s, "
++				"answering %d\n",
++				ctx->in_peer.len, ctx->in_peer.s, AAA_UNABLE_TO_DELIVER);
++		relay_send_error(&ctx->in_peer, ctx->req.s, ctx->req.len,
++				AAA_UNABLE_TO_DELIVER);
++	} else if(!relay_own_avp_data(ans)) {
++		AAAFreeMessage(&ans);
++	} else {
++		ans->hopbyhopId = ctx->hopbyhopId;
++		ans->in_peer = 0;
++		relay_send_answer(&ctx->in_peer, ans);
++	}
++	shm_free(ctx);
++}
++
++/**
++ * Whether a request has already been through us: one of its Route-Record
++ * AVPs, or its Origin-Host, is our own identity.
++ */
++static int relay_loop_detected(AAAMessage *req)
++{
++	AAA_AVP *avp;
++
++	if(req->orig_host && req->orig_host->data.len == config->fqdn.len
++			&& strncasecmp(req->orig_host->data.s, config->fqdn.s,
++					   config->fqdn.len)
++					   == 0)
++		return 1;
++	for(avp = req->avpList.head; avp; avp = avp->next)
++		if(avp->code == AVP_Route_Record && avp->vendorId == 0
++				&& avp->data.len == config->fqdn.len
++				&& strncasecmp(avp->data.s, config->fqdn.s, config->fqdn.len)
++						   == 0)
++			return 1;
++	return 0;
++}
++
++/**
++ * Relays a received request to the next hop, as a Diameter relay agent does
++ * (RFC 6733 6.1.9): the request goes on unchanged but for a Route-Record AVP
++ * naming the peer it came from and a Hop-by-Hop id of the next connection,
++ * and its answer comes back the same way, unchanged but for the Hop-by-Hop
++ * id. Nothing in between is parsed or kept, so any application passes.
++ *
++ * The request is answered here, with a protocol error, when it has been
++ * through us before (3005 DIAMETER_LOOP_DETECTED), or when there is no next
++ * hop, the next hop would be the peer it came from, or no answer comes
++ * before the transaction timeout (3002 DIAMETER_UNABLE_TO_DELIVER).
++ *
++ * Call it from a request handler, with the request the handler was given:
++ * it marks the request answered, so cdp does not answer it as well.
++ * @param req - the request received
++ * @param peer_id - FQDN of the next hop, or NULL/empty to use the routing table
++ * @returns 1 if relayed, -2 if answered for a loop, -3 if answered as
++ * undeliverable, -1 on error (the request is not answered)
++ */
++int AAARelayRequest(AAAMessage *req, str *peer_id)
++{
++	peer *in, *p;
++	AAAMessage *fwd = 0;
++	relay_ctx *ctx = 0;
++	cdp_trans_t *t;
++
++	if(!req || !is_req(req) || !req->in_peer || !req->buf.s) {
++		LM_ERR("only a request received from a peer can be relayed\n");
++		return -1;
++	}
++	if(req->answered) {
++		LM_ERR("request %d already answered, not relaying it\n",
++				req->commandCode);
++		return -1;
++	}
++	in = (peer *)req->in_peer;
++	if(!(req->flags & Flag_Proxyable)) {
++		LM_WARN("request %d from %.*s is not proxiable, not relaying it\n",
++				req->commandCode, in->fqdn.len, in->fqdn.s);
++		return -1;
++	}
++
++	ctx = shm_malloc(sizeof(relay_ctx) + in->fqdn.len + req->buf.len);
++	if(!ctx) {
++		LOG_NO_MEM("shm", sizeof(relay_ctx) + in->fqdn.len + req->buf.len);
++		return -1;
++	}
++	ctx->in_peer.s = (char *)(ctx + 1);
++	ctx->in_peer.len = in->fqdn.len;
++	memcpy(ctx->in_peer.s, in->fqdn.s, in->fqdn.len);
++	ctx->req.s = ctx->in_peer.s + ctx->in_peer.len;
++	ctx->req.len = req->buf.len;
++	memcpy(ctx->req.s, req->buf.s, req->buf.len);
++	ctx->hopbyhopId = req->hopbyhopId;
++
++	if(relay_loop_detected(req)) {
++		LM_WARN("request %d from %.*s has been through us already\n",
++				req->commandCode, in->fqdn.len, in->fqdn.s);
++		relay_send_error(&ctx->in_peer, ctx->req.s, ctx->req.len,
++				AAA_LOOP_DETECTED);
++		req->answered = 1;
++		shm_free(ctx);
++		return -2;
++	}
++
++	fwd = AAATranslateMessage((unsigned char *)req->buf.s, req->buf.len, 0);
++	if(!fwd || !relay_own_avp_data(fwd))
++		goto error;
++	if(AAACreateAndAddAVPToMessage(fwd, AVP_Route_Record,
++			   AAA_AVP_FLAG_MANDATORY, 0, in->fqdn.s, in->fqdn.len)
++			!= AAA_ERR_SUCCESS)
++		goto error;
++	fwd->hopbyhopId = next_hopbyhop();
++
++	if(peer_id && peer_id->len > 0)
++		p = get_peer_by_fqdn(peer_id);
++	else
++		p = get_routing_peer(fwd);
++	if(!p || p == in || (p->state != I_Open && p->state != R_Open)) {
++		if(p == in)
++			LM_WARN("request %d from %.*s would go back to it\n",
++					req->commandCode, in->fqdn.len, in->fqdn.s);
++		else
++			LM_WARN("no connected next hop for request %d from %.*s\n",
++					req->commandCode, in->fqdn.len, in->fqdn.s);
++		goto undeliverable;
++	}
++	LM_DBG("relaying request %d from %.*s to %.*s\n", req->commandCode,
++			in->fqdn.len, in->fqdn.s, p->fqdn.len, p->fqdn.s);
++
++	if(!cdp_add_trans(fwd, relay_callback, ctx, config->transaction_timeout, 1))
++		goto error;
++	if(!sm_process(p, Send_Message, fwd, 0, 0)) {
++		/* not sent, so the transaction never gets an answer */
++		t = cdp_take_trans(fwd);
++		if(t)
++			cdp_free_trans(t);
++		goto undeliverable;
++	}
++	req->answered = 1;
++	return 1;
++
++undeliverable:
++	relay_send_error(&ctx->in_peer, ctx->req.s, ctx->req.len,
++			AAA_UNABLE_TO_DELIVER);
++	req->answered = 1;
++	AAAFreeMessage(&fwd);
++	shm_free(ctx);
++	return -3;
++error:
++	if(fwd)
++		AAAFreeMessage(&fwd);
++	shm_free(ctx);
++	return -1;
++}
+diff --git a/src/modules/cdp/peerstatemachine.c b/src/modules/cdp/peerstatemachine.c
+index 712f701f45..b8059c0dd8 100644
+--- a/src/modules/cdp/peerstatemachine.c
++++ b/src/modules/cdp/peerstatemachine.c
+@@ -1072,14 +1072,18 @@ void R_Reject(peer *p, int sock)
+ /**
+  * Counts the applications of our configuration with this id and type. The
+  * Vendor-Id an application is advertised with does not count (RFC 6733 5.3).
++ * The Relay application is common with every other (RFC 6733 2.4), whatever
++ * its type, so a relay peer has all of ours, and as a relay we have all of
++ * the peer's.
+  */
+ static int count_config_applications(int id, int type)
+ {
+ 	int i, cnt = 0;
+ 
+ 	for(i = 0; i < config->applications_cnt; i++)
+-		if(id == config->applications[i].id
+-				&& config->applications[i].type == type)
++		if(id == RELAY_APP_ID || config->applications[i].id == RELAY_APP_ID
++				|| (id == config->applications[i].id
++						&& config->applications[i].type == type))
+ 			cnt++;
+ 	return cnt;
+ }

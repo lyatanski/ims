@@ -26,10 +26,10 @@ success. A first registration has no complete tunnel in either slot
 (contact_tunnel()) and still fails loudly.
 
 diff --git a/src/modules/ims_ipsec_pcscf/cmd.c b/src/modules/ims_ipsec_pcscf/cmd.c
-index 1636fe4..f33653f 100644
+index 1f07ecd2e1..5f256b4c30 100644
 --- a/src/modules/ims_ipsec_pcscf/cmd.c
 +++ b/src/modules/ims_ipsec_pcscf/cmd.c
-@@ -1320,6 +1320,36 @@ int ipsec_create(struct sip_msg *m, udomain_t *d, int _cflags)
+@@ -1372,6 +1372,36 @@ int ipsec_create(struct sip_msg *m, udomain_t *d, int _cflags)
  	ret = IPSEC_CMD_SUCCESS; // all good, set ret to SUCCESS, and exit
  
  cleanup:
