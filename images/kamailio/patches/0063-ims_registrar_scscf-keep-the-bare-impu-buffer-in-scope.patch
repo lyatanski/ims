@@ -1,0 +1,31 @@
+Keep the bare IMPU buffer of resolve_gruu() in scope until the end.
+
+When the public GRUU's IMPU is not found with its URI parameters,
+resolve_gruu() falls back to scheme:user@host, built in bare_buf, and on
+a hit sets impu = bare. bare_buf was declared inside the if block, so the
+later unlock_udomain(_d, &impu) and LM_DBG calls read it after its
+lifetime ended. Nothing reuses that stack slot today, but the compiler may,
+and then unlock_udomain() would hash other bytes and release the wrong
+slot, leaving the real one locked. Declare it at function scope.
+
+diff --git a/src/modules/ims_registrar_scscf/lookup.c b/src/modules/ims_registrar_scscf/lookup.c
+index 96efdf268c..039ff71e3f 100644
+--- a/src/modules/ims_registrar_scscf/lookup.c
++++ b/src/modules/ims_registrar_scscf/lookup.c
+@@ -387,6 +387,8 @@ int resolve_gruu(struct sip_msg *_m, udomain_t *_d)
+ 	ucontact_t *c;
+ 	str instance = STR_NULL;
+ 	char buf[GRUU_URI_MAX];
++	/* the bare IMPU fallback; impu may point here until the end */
++	char bare_buf[GRUU_URI_MAX];
+ 	str impu, pub_gruu = STR_NULL;
+ 	int found = 0;
+ 
+@@ -420,7 +422,6 @@ int resolve_gruu(struct sip_msg *_m, udomain_t *_d)
+ 	ul.lock_udomain(_d, &impu);
+ 	if(ul.get_impurecord(_d, &impu, &r) != 0) {
+ 		str bare;
+-		char bare_buf[GRUU_URI_MAX];
+ 
+ 		/* fall back to scheme:user@host if the IMPU is stored without params */
+ 		bare.s = bare_buf;
