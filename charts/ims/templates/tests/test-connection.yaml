@@ -3,6 +3,8 @@
 # - REGISTER
 # - SUBSCRIBE (reg)
 # - INVITE (if at least 2 UEs): answered, busy, cancelled (test.calls)
+# - INVITE with an MSRP session, messages both ways through the AGW's MSRP
+#   relay (test.msrp)
 apiVersion: v1
 kind: Pod
 metadata:
@@ -24,4 +26,6 @@ spec:
     {{- include "ims.test.env" . | nindent 4 }}
     - {name: IMS_SUBS,  value: {{ .Values.test.subscribers | quote }}}
     - {name: CALL_MIX,  value: {{ .Values.test.calls | quote }}}
+    - {name: IMS_MSRP,  value: {{ ternary "1" "0" (and .Values.test.msrp .Values.agw.enabled .Values.agw.msrp.enabled) | quote }}}
+    - {name: MSRP_SIZE, value: {{ .Values.test.msrpSize | quote }}}
     securityContext: {{- include "ims.test.securityContext" . | nindent 6 }}

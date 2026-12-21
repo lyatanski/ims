@@ -119,6 +119,12 @@ derived from the rest of the values or the cluster, and so not for
 {{- if and (eq "proxy" $cscf) .Values.agw.enabled }}
 - name: AGW
   value: {{ include "rtpengine.ng" .Subcharts.agw | quote }}
+{{- if .Values.agw.msrp.enabled }}
+- name: MSRP
+  value: {{ .Values.agw.msrp.port | quote }}
+- name: MSRPDB
+  value: {{ tpl .Values.agw.msrp.db . | quote }}
+{{- end }}
 {{- end }}
 {{- if or (eq "emergency" $cscf) (and (eq "proxy" $cscf) .Values.cscf.emergency.enabled) }}
 {{- include "ims.sosnum" . }}

@@ -169,6 +169,29 @@ udp:{{ include "rtpengine.name" . }}:{{ .Values.service.port }}
 {{- end }}
 
 {{/*
+What the media.interfaces entry named `name` binds, following an alias: a
+device name, a literal address or `any` (the pod's own, on eth0). For the
+MSRP relay's registration, which resolves a device name inside the pod.
+
+Call with (dict "root" $ "name" <interface name>).
+*/}}
+{{- define "rtpengine.interface.address" -}}
+{{- $want := .name -}}
+{{- $found := dict -}}
+{{- range .root.Values.media.interfaces }}{{ if eq .name $want }}{{ $found = . }}{{ end }}{{ end -}}
+{{- if not $found -}}
+{{- fail (printf "rtpengine: msrp names interface %q, which media.interfaces does not define" $want) -}}
+{{- end -}}
+{{- if $found.alias -}}
+{{- include "rtpengine.interface.address" (dict "root" .root "name" $found.alias) -}}
+{{- else if eq (toString $found.address) "any" -}}
+eth0
+{{- else -}}
+{{- $found.address -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 What replica `i`'s ng socket binds, as rtpengine's `listen-ng`: the pod
 address behind the Service. The pod name resolves to it (/etc/hosts).
 

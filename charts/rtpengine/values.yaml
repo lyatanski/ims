@@ -173,6 +173,30 @@ templates:
   outgoing: direction=internal direction=external strict-source replace-origin
   incoming: direction=external direction=internal strict-source replace-origin
 
+# An MSRP relay (RFC 4975) beside rtpengine, which passes m=message streams
+# through untouched: kamailio with its cscf/msrp.cfg, a container of this
+# pod and so on its addresses, relaying the frames of the sessions a client
+# points at it. The client is the P-CSCF of the ims chart, rtpengine being
+# its IMS-AGW; it writes the sessions to `db` and finds the relays there, as
+# each one registers its addresses in it every 10 s.
+msrp:
+  enabled: false
+  port: 2855
+  # The store the client shares, an ndb_redis server spec: addr=;port=;db=.
+  # Templated
+  db: ""
+  # The entries of media.interfaces facing the UEs and the core: the relay
+  # listens on every address, these are the ones it registers
+  access: access
+  core: core
+  image:
+    repository: ghcr.io/lyatanski/kamailio
+    tag: latest
+    pullPolicy: IfNotPresent
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {memory: 256Mi}
+
 # Where rtpengine reports a call whose media stopped (its `timeout`, 60 s):
 # an XMLRPC URL, `%%` standing for the address the call's offer came from.
 # The IBCF's is http://%%:9090/RPC2, and it ends such a call towards both

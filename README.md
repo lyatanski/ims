@@ -117,6 +117,8 @@ See [Tracing](doc/trace.md) for what each of those gives you.
   - [RFC 8506](https://www.rfc-editor.org/rfc/rfc8506.html)
   - [TS 32.299](https://www.etsi.org/deliver/etsi_ts/132200_132299/132299/18.00.00_60/ts_132299v180000p.pdf)
 - SMS [TS 24.341](https://www.etsi.org/deliver/etsi_ts/124300_124399/124341/18.00.00_60/ts_124341v180000p.pdf)
+- Messaging [TS 24.247](https://www.etsi.org/deliver/etsi_ts/124200_124299/124247/18.00.00_60/ts_124247v180000p.pdf)
+  - MSRP [RFC 4975](https://www.rfc-editor.org/rfc/rfc4975.html), connection setup [RFC 6135](https://www.rfc-editor.org/rfc/rfc6135.html)
 - Emergency [TS 23.167](https://www.etsi.org/deliver/etsi_ts/123100_123199/123167/18.02.00_60/ts_123167v180200p.pdf)
 
 
@@ -129,7 +131,7 @@ See [Tracing](doc/trace.md) for what each of those gives you.
 ## Components
 - IMS (compose.yml)
   - [x] [CSCF](doc/images.md#kamailio-p-cscfi-cscfs-cscf)
-    - [x] Proxy — every session's media anchored on rtpengine as its IMS-AGW, the Rx flows naming the AGW ([TS 23.228 Annex G](images/kamailio/cscf/proxy.cfg))
+    - [x] Proxy — every session's media anchored on rtpengine as its IMS-AGW, the Rx flows naming the AGW ([TS 23.228 Annex G](images/kamailio/cscf/proxy.cfg)); MSRP sessions pointed at the AGW's MSRP relay, a kamailio beside rtpengine ([cscf/msrp.cfg](images/kamailio/cscf/msrp.cfg)), TCP only, no MSRPS
     - [x] Interrogating
     - [x] Serving
     - [x] Emergency — PSAP chosen from local configuration by service URN and cell, no LRF ([TS 24.229 5.11](images/kamailio/cscf/emergency.cfg))

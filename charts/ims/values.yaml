@@ -107,6 +107,7 @@ db:
   serving: 4
   # the TAS's barring lists
   telephony: 5
+  # 6: the AGW's MSRP sessions (agw.msrp.db)
 
 replicaCount: 1
 
@@ -138,6 +139,11 @@ test:
   # CANCEL during early media. kill and nocredit need an OCS with a small
   # balance, which the chart does not deploy
   calls: ok,busy,noanswer,cancel
+  # MSRP sessions (pro2call's IMS_MSRP) between the same pairs, through the
+  # AGW's relay (agw.msrp): messages both ways, one of `msrpSize` bytes
+  # in chunks among them. Off, or with an image older than the phase, none
+  msrp: true
+  msrpSize: 6000
   # ipv4 | ipv6 | ipv4v6: the PDN the UE asks for. ipv6 and ipv4v6 register
   # and call over IPv6, which needs an IPv6 gm.addresses entry and a dual-stack cluster.
   pdnType: ipv4
@@ -303,6 +309,18 @@ trgw:
 # `db.offset` on.
 agw:
   enabled: true
+  # Its MSRP relay, a kamailio beside each rtpengine (cscf/msrp.cfg): the
+  # m=message streams of session-mode messaging go through it as the media of
+  # a call goes through rtpengine, the P-CSCF pointing them at it
+  # (cscf/proxy.cfg route[MSRP_SDP]) through the sessions it writes to `db`.
+  # Off, MSRP goes end to end. `image` is the CSCFs' kamailio
+  msrp:
+    enabled: true
+    port: 2855
+    db: "addr={{ .Release.Name }}-valkey;port=6379;db=6"
+    image:
+      repository: ghcr.io/lyatanski/kamailio
+      tag: latest
   valkey:
     enabled: false
     address: "{{ .Release.Name }}-valkey:6379"

@@ -96,6 +96,48 @@ spec:
         volumeMounts:
         - name: conf
           mountPath: /etc/rtpengine
+      {{- with .Values.msrp }}
+      {{- if .enabled }}
+      # The MSRP relay. It registers the addresses of its two interfaces,
+      # resolved here as rtpengine resolves a device name
+      - name: msrp
+        imagePullPolicy: {{ .image.pullPolicy }}
+        image: {{ printf "%s:%s" .image.repository (.image.tag | toString) }}
+        command:
+        - sh
+        - -ec
+        - |
+          addr() {
+            case "$1" in
+            *:*) [ "$2" = 6 ] && echo "$1" || true ;;
+            *.*) [ "$2" = 4 ] && echo "$1" || true ;;
+            *) ip -o "-$2" addr show dev "$1" | awk '{print $4}' | grep -v '^fe80:' | cut -d/ -f1 | head -1 ;;
+            esac
+          }
+          export MSRP_ACCESS4="$(addr {{ include "rtpengine.interface.address" (dict "root" $ "name" .access) }} 4)"
+          export MSRP_ACCESS6="$(addr {{ include "rtpengine.interface.address" (dict "root" $ "name" .access) }} 6)"
+          export MSRP_CORE4="$(addr {{ include "rtpengine.interface.address" (dict "root" $ "name" .core) }} 4)"
+          exec kamailio -DD -E -M 16 -f /etc/cscf/msrp.cfg
+        env:
+        - name: MSRP
+          value: {{ .port | quote }}
+        - name: MSRPDB
+          value: {{ required "msrp.db: the store the relay shares with its client" (tpl .db $) | quote }}
+        ports:
+        - name: msrp
+          containerPort: {{ .port }}
+          protocol: TCP
+        readinessProbe:
+          tcpSocket:
+            port: msrp
+        livenessProbe:
+          tcpSocket:
+            port: msrp
+        {{- with .resources }}
+        resources: {{- toYaml . | nindent 10 }}
+        {{- end }}
+      {{- end }}
+      {{- end }}
       {{- if .Values.bgp.enabled }}
       {{- $bird := printf "%s:%s" .Values.bgp.image.repository (.Values.bgp.image.tag | toString) }}
       - name: bird
