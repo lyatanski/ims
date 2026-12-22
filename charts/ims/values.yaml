@@ -336,6 +336,10 @@ agw:
       network:
         enabled: true
         name: media
+        # Facing the UEs, as Gm: the MSRP relay's TCP connections to them
+        # take their MSS from it, and a segment of 1500 no longer fits once
+        # the UE side adds GTP-U. RTP never comes near it
+        mtu: "{{ .Values.global.ue.mtu }}"
         config:
           cniVersion: 0.3.1
           type: macvlan

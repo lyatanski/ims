@@ -125,7 +125,10 @@ media:
   #              `address` comes from. Without one, `address` can still only be
   #              an address the pod already has -- under Kubernetes that means
   #              the pod address, routable from inside the cluster and nowhere
-  #              else.
+  #              else. Its optional `mtu` (templated) caps the interface, as
+  #              an interface facing the UEs needs: a TCP peer there (MSRP)
+  #              otherwise advertises an MSS whose segments no longer fit
+  #              once the UE's side wraps them in GTP-U.
   #
   # Media moves onto these interfaces; control stays off them. The client
   # reaches the ng socket through the ClusterIP Service, pinned to one replica

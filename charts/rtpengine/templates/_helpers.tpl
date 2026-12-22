@@ -90,11 +90,19 @@ this one is the easier of the two to miss: the CNI network name is what
 host-local keys its allocations on -- /var/lib/cni/networks/<name> -- so two
 releases sharing it hand out addresses from one pool into two subnets.
 
+The network's `mtu`, templated, becomes the config's `mtu` unless the config
+sets one: the MTU a UE's packets have left inside the GTP-U tunnel, for an
+interface that faces the UEs (the parent's `global.ue.mtu`).
+
 Call with (dict "root" $ "network" <interface's network dict>).
 */}}
 {{- define "rtpengine.network.config" -}}
 {{- $name := include "rtpengine.network.name" (dict "root" .root "name" .network.name) -}}
-{{- toJson (merge (deepCopy .network.config) (dict "name" $name)) -}}
+{{- $c := merge (deepCopy .network.config) (dict "name" $name) -}}
+{{- if and .network.mtu (not (hasKey $c "mtu")) -}}
+{{- $_ := set $c "mtu" (int (tpl (toString .network.mtu) .root)) -}}
+{{- end -}}
+{{- toJson $c -}}
 {{- end }}
 
 {{/*

@@ -334,6 +334,8 @@ jobs:
               network:
                 enabled: true
                 name: media
+                # Gm's MTU: the MSRP relay's TCP to the UEs takes its MSS from it
+                mtu: "{{ .Values.global.ue.mtu }}"
                 config:
                   cniVersion: 0.3.1
                   type: bridge
