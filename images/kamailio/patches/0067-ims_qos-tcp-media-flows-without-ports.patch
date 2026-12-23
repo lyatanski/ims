@@ -1,0 +1,63 @@
+Leave the ports out of the flow descriptions of TCP media in ims_qos.
+
+A TCP media line (TCP/MSRP, TCP/TLS/MSRP, TCP/BFCP) carries the port of
+the end that listens. The other end, the active one of RFC 4145 and
+RFC 6135, connects from any port it gets. Flow descriptions with the
+ports of both m= lines then describe a connection that never exists, and
+the PCEF gates every packet of the one that does.
+
+For a TCP transport the two flows name the addresses only, as
+omit_flow_ports does for every media line.
+
+diff --git a/src/modules/ims_qos/rx_avp.c b/src/modules/ims_qos/rx_avp.c
+index 9e718a48b7..a09a000cdb 100644
+--- a/src/modules/ims_qos/rx_avp.c
++++ b/src/modules/ims_qos/rx_avp.c
+@@ -876,6 +876,11 @@ AAA_AVP *rx_create_media_subcomponent_avp(int number, str *proto, str *ipA,
+ 	int proto_len = strlen(proto_nr);
+ 	/* RTCP only goes with RTP */
+ 	int with_rtcp = include_rtcp_fd && rx_proto_is_rtp(proto);
++	/* Over TCP only the passive end's port is in the SDP
++	 * (RFC 4145, RFC 6135); the active end connects from any port. The
++	 * flows of a TCP media line (TCP/MSRP, ...) name the two addresses,
++	 * not the ports, or the active end's packets match none of them */
++	int omit_ports = omit_flow_ports || strcmp(proto_nr, "6") == 0;
+ 
+ 	if(str2int(portA, (unsigned int *)&intportA) != 0) {
+ 		LM_ERR("Invalid port A\n");
+@@ -895,7 +900,7 @@ AAA_AVP *rx_create_media_subcomponent_avp(int number, str *proto, str *ipA,
+ 	/*IMS Flow descriptions*/
+ 	/*first flow is the receive flow*/
+ 
+-	if(omit_flow_ports) {
++	if(omit_ports) {
+ 		len = (permit_out.len + from_s.len + to_s.len + ipB->len + ipA->len + 4
+ 					  + proto_len + 1 /*nul terminator*/)
+ 			  * sizeof(char);
+@@ -917,7 +922,7 @@ AAA_AVP *rx_create_media_subcomponent_avp(int number, str *proto, str *ipA,
+ 		flowdata_buflen = len;
+ 	}
+ 
+-	if(omit_flow_ports) {
++	if(omit_ports) {
+ 		flowdata_buf.len =
+ 				snprintf(flowdata_buf.s, len, permit_out_without_ports,
+ 						proto_nr, ipA->len, ipA->s, ipB->len, ipB->s);
+@@ -935,7 +940,7 @@ AAA_AVP *rx_create_media_subcomponent_avp(int number, str *proto, str *ipA,
+ 	cdpb.AAAAddAVPToList(&list, flow_description1);
+ 
+ 	/*second flow*/
+-	if(omit_flow_ports) {
++	if(omit_ports) {
+ 		len2 = (permit_in.len + from_s.len + to_s.len + ipB->len + ipA->len + 4
+ 					   + proto_len + 1 /*nul terminator*/)
+ 			   * sizeof(char);
+@@ -958,7 +963,7 @@ AAA_AVP *rx_create_media_subcomponent_avp(int number, str *proto, str *ipA,
+ 		flowdata_buflen = len;
+ 	}
+ 
+-	if(omit_flow_ports) {
++	if(omit_ports) {
+ 		flowdata_buf.len =
+ 				snprintf(flowdata_buf.s, len, permit_in_without_ports, proto_nr,
+ 						ipB->len, ipB->s, ipA->len, ipA->s);

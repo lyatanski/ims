@@ -331,6 +331,17 @@ IPv6 is answered in IPv6.
 - **Rx**: the flows are the UE's own address and the AGW's access side. The
   P-CSCF rewrites what goes to the UE before Rx_AAR reads it: a request
   before its transaction exists, a reply in the core reply route.
+- **MSRP**: rtpengine passes an `m=message` stream through untouched, so
+  each replica has an MSRP relay beside it (`agw.msrp`): a kamailio
+  container with `cscf/msrp.cfg`, on the pod's addresses and port 2855.
+  The P-CSCF points the stream at it in the SDP, the UE at the `access`
+  side and the core at the `core` side, and writes the session to valkey
+  (`agw.msrp.db`), where the relay reads it. Each relay registers its
+  addresses there every 10 s; a new session takes the one registered last,
+  and keeps it. A replica that goes takes its TCP connections with it, so
+  its sessions end; with `bgp` the relay still registers the interface's
+  own address, not the pair's. The Rx flow is TCP to the relay with no
+  ports, on the default bearer. Off, the stream goes end to end.
 
 ## TrGW (rtpengine)
 The same challenges as the Proxy-CSCF apply. [whereabouts](https://github.com/k8snetworkplumbingwg/whereabouts) with host device/macvlan could be utilised as the IP in the SDP is assigned by the rtpengine when offer/answer is forwarded to it. IP allocation pool could be used for these cases.

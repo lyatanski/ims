@@ -90,11 +90,19 @@ this one is the easier of the two to miss: the CNI network name is what
 host-local keys its allocations on -- /var/lib/cni/networks/<name> -- so two
 releases sharing it hand out addresses from one pool into two subnets.
 
+The network's `mtu`, templated, becomes the config's `mtu` unless the config
+sets one: the MTU a UE's packets have left inside the GTP-U tunnel, for an
+interface that faces the UEs (the parent's `global.ue.mtu`).
+
 Call with (dict "root" $ "network" <interface's network dict>).
 */}}
 {{- define "rtpengine.network.config" -}}
 {{- $name := include "rtpengine.network.name" (dict "root" .root "name" .network.name) -}}
-{{- toJson (merge (deepCopy .network.config) (dict "name" $name)) -}}
+{{- $c := merge (deepCopy .network.config) (dict "name" $name) -}}
+{{- if and .network.mtu (not (hasKey $c "mtu")) -}}
+{{- $_ := set $c "mtu" (int (tpl (toString .network.mtu) .root)) -}}
+{{- end -}}
+{{- toJson $c -}}
 {{- end }}
 
 {{/*
@@ -166,6 +174,29 @@ Call with this chart's context -- from a parent, `.Subcharts.rtpengine`.
 */}}
 {{- define "rtpengine.ng" -}}
 udp:{{ include "rtpengine.name" . }}:{{ .Values.service.port }}
+{{- end }}
+
+{{/*
+What the media.interfaces entry named `name` binds, following an alias: a
+device name, a literal address or `any` (the pod's own, on eth0). For the
+MSRP relay's registration, which resolves a device name inside the pod.
+
+Call with (dict "root" $ "name" <interface name>).
+*/}}
+{{- define "rtpengine.interface.address" -}}
+{{- $want := .name -}}
+{{- $found := dict -}}
+{{- range .root.Values.media.interfaces }}{{ if eq .name $want }}{{ $found = . }}{{ end }}{{ end -}}
+{{- if not $found -}}
+{{- fail (printf "rtpengine: msrp names interface %q, which media.interfaces does not define" $want) -}}
+{{- end -}}
+{{- if $found.alias -}}
+{{- include "rtpengine.interface.address" (dict "root" .root "name" $found.alias) -}}
+{{- else if eq (toString $found.address) "any" -}}
+eth0
+{{- else -}}
+{{- $found.address -}}
+{{- end -}}
 {{- end }}
 
 {{/*

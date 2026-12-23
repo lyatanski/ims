@@ -18,26 +18,52 @@ after an ASR) was never sent, and ims_qos waits for the STA to tear down.
 - Process_CER() had the same pair compare, so a peer advertising Rx plainly
   to us configured with vendor 10415, or the reverse, got 5010
   DIAMETER_NO_COMMON_APPLICATION.
+- The Relay application is common with every other application (RFC 6733
+  2.4), whatever its type: a CER from a relay, which advertises only
+  0xffffffff, got 5010 DIAMETER_NO_COMMON_APPLICATION, and so did any CER
+  sent to a cdp configured as a relay.
+- An application id in the configuration is parsed as unsigned, so the
+  Relay application can be configured as 4294967295.
 
+diff --git a/src/modules/cdp/configparser.c b/src/modules/cdp/configparser.c
+index 1f3d1394d5..02e69fe078 100644
+--- a/src/modules/cdp/configparser.c
++++ b/src/modules/cdp/configparser.c
+@@ -424,7 +424,10 @@ dp_config *parse_dp_config(xmlDocPtr doc)
+ 				//Application
+ 				xc = xmlGetProp(child, (xmlChar *)"id");
+ 				if(xc) {
+-					x->applications[x->applications_cnt].id = atoi((char *)xc);
++					/* unsigned, so the Relay application, 4294967295, can be
++					 * configured as such */
++					x->applications[x->applications_cnt].id =
++							(int)strtoul((char *)xc, 0, 0);
+ 					xmlFree(xc);
+ 				}
+ 				xc = xmlGetProp(child, (xmlChar *)"vendor");
 diff --git a/src/modules/cdp/peerstatemachine.c b/src/modules/cdp/peerstatemachine.c
-index decba1fdca..712f701f45 100644
+index 6f33b06d2c..ac40115148 100644
 --- a/src/modules/cdp/peerstatemachine.c
 +++ b/src/modules/cdp/peerstatemachine.c
-@@ -1069,6 +1069,21 @@ void R_Reject(peer *p, int sock)
+@@ -1067,6 +1067,25 @@ void R_Reject(peer *p, int sock)
  	close(sock);
  }
  
 +/**
 + * Counts the applications of our configuration with this id and type. The
 + * Vendor-Id an application is advertised with does not count (RFC 6733 5.3).
++ * The Relay application is common with every other (RFC 6733 2.4), whatever
++ * its type, so a relay peer has all of ours, and as a relay we have all of
++ * the peer's.
 + */
 +static int count_config_applications(int id, int type)
 +{
 +	int i, cnt = 0;
 +
 +	for(i = 0; i < config->applications_cnt; i++)
-+		if(id == config->applications[i].id
-+				&& config->applications[i].type == type)
++		if(id == RELAY_APP_ID || config->applications[i].id == RELAY_APP_ID
++				|| (id == config->applications[i].id
++						&& config->applications[i].type == type))
 +			cnt++;
 +	return cnt;
 +}
@@ -45,7 +71,7 @@ index decba1fdca..712f701f45 100644
  /**
   * Process a Capabilities Exchange Request.
   * Checks whether there are common applications.
-@@ -1080,63 +1095,32 @@ void R_Reject(peer *p, int sock)
+@@ -1078,63 +1097,32 @@ void R_Reject(peer *p, int sock)
  int Process_CER(peer *p, AAAMessage *cer)
  {
  	int common_app = 0;

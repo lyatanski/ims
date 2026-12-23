@@ -1,0 +1,32 @@
+Initialise the lock owner of every ims_usrloc_scscf IMPU slot.
+
+new_udomain() takes the slot table from shm_malloc(), which does not zero
+it, and init_slot() set the list and the lock but neither locker_pid nor
+recursive_lock_level. unlock_ulslot() releases the lock only when
+recursive_lock_level is 0, so a slot that came up with a leftover non-zero
+value stayed locked after its first lock_ulslot(): the usrloc timer took
+it, every worker that looked up an IMPU hashing there (impu_registered(),
+the SAA callback's update_contacts()) then waited forever, and the S-CSCF
+stopped answering REGISTERs. A leftover locker_pid equal to a process's
+pid would let that process skip the lock instead.
+
+Whether the table comes up clean depends on what shm held before: on a
+fresh pool it is zeros, which hid this. Loading the tls module, which
+allocates in shm ahead of every other module's mod_init, was enough to
+leave two slots out of 512 with recursive_lock_level 0x746d.
+
+diff --git a/src/modules/ims_usrloc_scscf/hslot.c b/src/modules/ims_usrloc_scscf/hslot.c
+--- a/src/modules/ims_usrloc_scscf/hslot.c
++++ b/src/modules/ims_usrloc_scscf/hslot.c
+@@ -146,6 +146,11 @@
+ 	_s->first = 0;
+ 	_s->last = 0;
+ 	_s->d = _d;
++	/* the table is not zeroed: a stale recursive_lock_level keeps
++	 * unlock_ulslot() from ever releasing the lock, a stale locker_pid
++	 * lets that process skip taking it */
++	atomic_set(&_s->locker_pid, 0);
++	_s->recursive_lock_level = 0;
+ 
+ #ifdef GEN_LOCK_T_PREFERED
+ 	_s->lock = &ul_locks->locks[n % ul_locks_no];

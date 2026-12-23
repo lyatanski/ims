@@ -119,6 +119,12 @@ derived from the rest of the values or the cluster, and so not for
 {{- if and (eq "proxy" $cscf) .Values.agw.enabled }}
 - name: AGW
   value: {{ include "rtpengine.ng" .Subcharts.agw | quote }}
+{{- if .Values.agw.msrp.enabled }}
+- name: MSRP
+  value: {{ .Values.agw.msrp.port | quote }}
+- name: MSRPDB
+  value: {{ tpl .Values.agw.msrp.db . | quote }}
+{{- end }}
 {{- end }}
 {{- if or (eq "emergency" $cscf) (and (eq "proxy" $cscf) .Values.cscf.emergency.enabled) }}
 {{- include "ims.sosnum" . }}
@@ -461,6 +467,10 @@ testing the HSS rather than the IMS.
 - {name: PGW_IP,           value: {{ .Values.global.core.release }}-smf.{{ .Release.Namespace }}.svc.cluster.local}
 - {name: GTPU_IFACE,       value: eth0}
 - {name: GTPU_INNER_IFACE, value: eth0}
+# The UE's route to the P-CSCF gets Gm's MTU, not the tunnel's own 1500-36:
+# the node answers a larger packet with an ICMP frag-needed the UE's GTP-U
+# decap drops, and its TCP over ESP then stalls until blackhole probing
+- {name: GTPU_INNER_MTU,   value: {{ .Values.global.ue.mtu | quote }}}
 {{- with .Values.test.t3ms }}
 - {name: GTP_T3_MS,        value: {{ . | quote }}}
 {{- end }}

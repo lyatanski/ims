@@ -1,0 +1,40 @@
+Start a new registration epoch when a contact registers with a new Call-ID.
+
+Temporary GRUUs are bound to one registration by the contact's Call-ID,
+creation time and first CSeq, and gruu_temp_match() rejects a token whose
+CSeq is outside [first_cseq, cseq]. With the default CONTACT_ONLY matching
+a UE that restarts and registers again with a new Call-ID while its
+binding is still valid updates the existing contact: mem_update_ucontact()
+took the new CSeq but kept the old Call-ID and epoch. If the new CSeq was
+below the old first_cseq, every temporary GRUU handed out from then on
+failed to resolve; if it was above, the temporary GRUUs of the old Call-ID
+stayed valid, which RFC 5627 sections 3.2 and 5.4 forbid.
+
+Store the new Call-ID and reset created and first_cseq when it changes.
+In db_mode WRITE_THROUGH the new Call-ID is written with the contact.
+
+diff --git a/src/modules/ims_usrloc_scscf/ucontact.c b/src/modules/ims_usrloc_scscf/ucontact.c
+index 083cb586bd..491f96b02e 100644
+--- a/src/modules/ims_usrloc_scscf/ucontact.c
++++ b/src/modules/ims_usrloc_scscf/ucontact.c
+@@ -373,8 +373,18 @@ int mem_update_ucontact(ucontact_t *_c, ucontact_info_t *_ci)
+ 
+ 	char *ptr;
+ 
+-	/* No need to update Callid as it is constant
+-     * per ucontact (set at insert time)  -bogdan */
++	/* a REGISTER with a new Call-ID (e.g. the UE restarted) is a new
++	 * registration of the same contact: keep its Call-ID and start a new
++	 * registration epoch, which temporary GRUUs are bound to (RFC 5627
++	 * sections 3.2 and 5.4) */
++	if(_ci->callid && _ci->callid->len > 0
++			&& (_ci->callid->len != _c->callid.len
++					|| memcmp(_ci->callid->s, _c->callid.s, _ci->callid->len)
++							   != 0)) {
++		update_str(&_c->callid, _ci->callid);
++		_c->created = time(NULL);
++		_c->first_cseq = _ci->cseq;
++	}
+ 
+ 	update_str(&_c->user_agent, _ci->user_agent);
+ 

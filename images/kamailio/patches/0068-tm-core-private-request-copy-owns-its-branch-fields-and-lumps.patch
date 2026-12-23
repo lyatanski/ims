@@ -1,0 +1,104 @@
+tm, core: make the private copy of a shared request own what it frees.
+
+Since f340deb16d prepare_new_uac() works on a sip_msg_copy() of a request
+cloned in shm, so every t_relay() from a failure route or after a resumed
+transaction does. free_sip_msg() then frees that copy, which did not own
+all of it:
+
+- copy_lump_list() kept LUMPFLAG_SHMEM on lumps it had copied to pkg, and
+  free_lump() aborts on it. A Record-Route or P-Asserted-Identity added
+  before the transaction was created is enough.
+- without a branch route the uri, path, instance, ruid and user agent of
+  the branch were assigned to the copy as borrowed pointers: the previous
+  values leaked, and the borrowed ones were freed ("bad pointer ... called
+  from reset_new_uri"), a double free if they were in pkg.
+- with a branch route they were not set at all, so each branch was built
+  with the R-URI of the request instead of its own.
+
+Clear the flag, and give the copy pkg duplicates of the branch's values.
+
+diff --git a/src/core/data_lump.c b/src/core/data_lump.c
+index c524b9f00b..253cfff199 100644
+--- a/src/core/data_lump.c
++++ b/src/core/data_lump.c
+@@ -669,6 +669,8 @@ static struct lump *copy_lump_list_r(
+ 	}
+ 
+ 	memcpy(new_lump, l, sizeof(struct lump));
++	/* the copy and its value are in pkg, whatever the original was */
++	new_lump->flags &= ~(LUMPFLAG_SHMEM | LUMPFLAG_DUPED);
+ 	new_lump->next = new_lump->before = new_lump->after = 0;
+ 	if(l->op == LUMP_ADD) {
+ 		if(l->u.value != NULL) {
+diff --git a/src/modules/tm/t_fwd.c b/src/modules/tm/t_fwd.c
+index 8c4db4a4a8..3b44edf98d 100644
+--- a/src/modules/tm/t_fwd.c
++++ b/src/modules/tm/t_fwd.c
+@@ -289,6 +289,41 @@ void tm_branch_restore_msg_fields(sip_msg_t *i_req, tm_branch_bak_t *bbak)
+ 	i_req->body_lumps = bbak->body_lumps_backup;
+ }
+ 
++/**
++ * set the branch attributes in a private copy of the request
++ *
++ * sip_msg_copy() duplicated the values of the request, not the ones of the
++ * branch. They are replaced with pkg duplicates, because free_sip_msg()
++ * frees whatever the copy points to. The dst uri is set to next_hop only if
++ * set_dst is not 0, otherwise the one of the request is kept.
++ */
++static int tm_branch_set_copy_fields(sip_msg_t *c_req, str *uri, str *next_hop,
++		str *path, str *instance, str *ruid, str *location_ua, int flags,
++		int set_dst)
++{
++	tm_branch_bak_t cbak;
++	str dst_uri = STR_NULL;
++	int ret;
++
++	reset_new_uri(c_req);
++	reset_path_vector(c_req);
++	reset_instance(c_req);
++	reset_ruid(c_req);
++	reset_ua(c_req);
++	if(set_dst) {
++		reset_dst_uri(c_req);
++	} else {
++		dst_uri = c_req->dst_uri;
++		flags |= UAC_SKIP_BR_DST_F;
++	}
++	memset(&cbak, 0, sizeof(tm_branch_bak_t));
++	ret = tm_branch_duplicate_msg_fields(c_req, uri, next_hop, path, instance,
++			ruid, location_ua, flags, &cbak);
++	if(!set_dst)
++		c_req->dst_uri = dst_uri;
++	return ret;
++}
++
+ /** prepares a new branch "buffer".
+  * Creates the buffer used in the branch rb, fills everything needed (
+  * the sending information: t->uac[branch].request.dst, branch buffer, uri
+@@ -400,6 +435,11 @@ static int prepare_new_uac(struct cell *t, struct sip_msg *i_req, int branch,
+ 				ret = E_OUT_OF_MEM;
+ 				goto error03;
+ 			}
++		} else if(tm_branch_set_copy_fields(b_req, uri, next_hop, path,
++						  instance, ruid, location_ua, flags, 1)
++				  < 0) {
++			ret = E_OUT_OF_MEM;
++			goto error03;
+ 		}
+ 		if(likely(branch_route)) {
+ 			/* run branch_route actions if provided */
+@@ -486,6 +526,13 @@ static int prepare_new_uac(struct cell *t, struct sip_msg *i_req, int branch,
+ 		 * callbacks execution */
+ 		if(b_req->path_vec.s != 0 && bbak.free_path == 0)
+ 			bbak.free_path = 1;
++	} else if(l_copy == 1) {
++		if(tm_branch_set_copy_fields(b_req, uri, next_hop, path, instance, ruid,
++				   location_ua, flags, 0)
++				< 0) {
++			ret = E_OUT_OF_MEM;
++			goto error03;
++		}
+ 	} else {
+ 		/* no branch route and no TMCB_REQUEST_FWDED callback => set
+ 		 * msg uri and path to the new values (if needed) */

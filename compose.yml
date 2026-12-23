@@ -47,6 +47,11 @@ services:
       # The IMS-AGW's ng socket, by address as the IBCF's RTPADR; unset, the
       # media goes end to end
       AGW: udp:${AGWv4}:9910
+      # The AGW's MSRP relay (msrp below): its port, and the store where this
+      # P-CSCF writes the sessions (cscf/proxy.cfg route[MSRP_SDP]) and finds
+      # the relay. Unset, MSRP goes end to end
+      MSRP: ${MSRP_PORT:-2855}
+      MSRPDB: addr=redis;port=6379;db=7
     configs:
     - source: pcscf.xml
       target: /etc/cscf/diameter.xml
@@ -60,6 +65,8 @@ services:
       kmod:
         condition: service_completed_successfully
       agw:
+        condition: service_healthy
+      msrp:
         condition: service_healthy
 
   icscf:
@@ -206,6 +213,30 @@ services:
       interval: 5s
       start_period: 5s
 
+  # The AGW's MSRP relay (cscf/msrp.cfg), kamailio in the AGW's network
+  # namespace: rtpengine passes m=message through, so the frames of the
+  # sessions the P-CSCF points at the AGW come here, on both addresses
+  msrp:
+    image: ghcr.io/lyatanski/kamailio
+    command: -f /etc/cscf/msrp.cfg
+    network_mode: service:agw
+    environment:
+      DEBUG:
+      MSRP: ${MSRP_PORT:-2855}
+      MSRPDB: addr=redis;port=6379;db=7
+      MSRP_ACCESS4: ${AGWv4}
+      MSRP_ACCESS6: ${AGWv6}
+    healthcheck:
+      test: nc -z 127.0.0.1 ${MSRP_PORT:-2855}
+      retries: 60
+      interval: 5s
+      start_period: 5s
+    depends_on:
+      agw:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   route-sip:
     << : *route
     network_mode: service:pcscf
@@ -284,6 +315,12 @@ services:
       CALL_RING_MS:
       CALL_KILL_HOLD_MS:
       REG_EVENT_EXPIRES:
+      # Session-mode messaging (TS 24.247) through the AGW's MSRP relay,
+      # before the calls (a call mix ending in nocredit leaves no credit for
+      # them); IMS_MSRP=0 skips it
+      IMS_MSRP: ${IMS_MSRP:-1}
+      MSRP_MESSAGES:
+      MSRP_SIZE: ${MSRP_SIZE:-6000}
     cap_add:
     - NET_ADMIN   # ESP SAs and policies, the transparent UE socket, the TC hook
     - BPF         # loading the GTP-U datapath

@@ -1,0 +1,48 @@
+Authorise an Rx Media-Component of Media-Type MESSAGE instead of refusing it.
+
+An MSRP session (TS 24.247, m=message TCP/MSRP) reaches the PCRF as a
+Media-Component-Description of Media-Type MESSAGE (6). pcrf_gx_send_rar()
+knows AUDIO, VIDEO and CONTROL only and answers anything else with
+
+    ERROR: Not implemented : [Media-Type:6]
+    AAA  Result-Code = DIAMETER_INVALID_AVP_VALUE (5004)
+
+so the P-CSCF's AAR for every session-mode messaging session fails.
+
+TS 23.203's standardized QCIs put TCP-based chat on 8 or 9, non-GBR. A
+MESSAGE component now takes the subscriber's PCC Rule of QCI 8 when the
+profile has one, as AUDIO takes QCI 1, and stays on the default bearer
+otherwise, as CONTROL does without a QCI 5 rule: the AAR is answered
+2001 and no Charging-Rule-Install goes to the PCEF for it.
+
+diff --git a/src/pcrf/pcrf-gx-path.c b/src/pcrf/pcrf-gx-path.c
+index 5dd427a..d1b5866 100644
+--- a/src/pcrf/pcrf-gx-path.c
++++ b/src/pcrf/pcrf-gx-path.c
+@@ -1245,6 +1245,12 @@ int pcrf_gx_send_rar(
+             case OGS_DIAM_RX_MEDIA_TYPE_CONTROL:
+                 qos_index = OGS_QOS_INDEX_5;
+                 break;
++            case OGS_DIAM_RX_MEDIA_TYPE_MESSAGE:
++                /* TS 23.203 standardized QCIs: TCP-based chat is 8 or 9.
++                 * A PCC Rule of QCI 8 in the profile carries it; without
++                 * one it stays on the default bearer (below) */
++                qos_index = 8;
++                break;
+             default:
+                 ogs_error("Not implemented : [Media-Type:%d]",
+                         media_component->media_type);
+@@ -1260,6 +1266,13 @@ int pcrf_gx_send_rar(
+                 }
+             }
+ 
++            if (!db_pcc_rule && (media_component->media_type
++                    == OGS_DIAM_RX_MEDIA_TYPE_MESSAGE)) {
++                ogs_info("[%s:%s] Media-Type MESSAGE on the default bearer",
++                        sess_data->imsi_bcd, sess_data->apn);
++                continue;
++            }
++
+             if (!db_pcc_rule && (media_component->media_type
+                     == OGS_DIAM_RX_MEDIA_TYPE_CONTROL)) {
+                 /*

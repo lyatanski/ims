@@ -1,0 +1,148 @@
+Rebuild the IMPU of a public GRUU without a user part or with a port.
+
+A public GRUU is the IMPU with a "gr" parameter. gruu_public_impu() and
+the bare fallbacks of lookup() and resolve_gruu() rebuilt the IMPU as
+scheme:user@host: sip:example.org became sip:@example.org and the port of
+sip:user@example.org:5070 was dropped, so the GRUUs of such IMPUs were
+advertised but never resolved (404). Build scheme:[user@]host[:port] in
+one helper, gruu_bare_impu(), and use it in all three places.
+
+diff --git a/src/modules/ims_registrar_scscf/gruu.c b/src/modules/ims_registrar_scscf/gruu.c
+index aa202a2ca9..b364b2d933 100644
+--- a/src/modules/ims_registrar_scscf/gruu.c
++++ b/src/modules/ims_registrar_scscf/gruu.c
+@@ -525,17 +525,13 @@ int gruu_print_public(char *buf, int max, str *impu, str *instance, int sos)
+ 	return len;
+ }
+ 
+-int gruu_public_impu(
+-		struct sip_uri *puri, str *ruri, char *buf, int max, str *impu)
++int gruu_bare_impu(struct sip_uri *puri, char *buf, int max, str *impu)
+ {
+-	param_hooks_t hooks;
+-	param_t *params = NULL, *p;
+-	str pstr, scheme;
++	str scheme;
+ 	char *w;
+ 	int n;
+ 
+-	(void)ruri;
+-	if(!puri || !buf || !impu || max <= 0)
++	if(!puri || !buf || !impu || max <= 0 || puri->host.len <= 0)
+ 		return -1;
+ 	if(puri->type == SIPS_URI_T) {
+ 		scheme.s = "sips";
+@@ -546,9 +542,9 @@ int gruu_public_impu(
+ 	} else {
+ 		return -1;
+ 	}
+-	/* scheme:user@host */
+-	n = scheme.len + 1 + puri->user.len
+-		+ (puri->host.len > 0 ? 1 + puri->host.len : 0);
++	/* scheme:[user@]host[:port] */
++	n = scheme.len + 1 + (puri->user.len > 0 ? puri->user.len + 1 : 0)
++		+ puri->host.len + (puri->port.len > 0 ? 1 + puri->port.len : 0);
+ 	if(n > max)
+ 		return -1;
+ 	w = buf;
+@@ -558,12 +554,33 @@ int gruu_public_impu(
+ 	if(puri->user.len > 0) {
+ 		memcpy(w, puri->user.s, puri->user.len);
+ 		w += puri->user.len;
+-	}
+-	if(puri->host.len > 0) {
+ 		*w++ = '@';
+-		memcpy(w, puri->host.s, puri->host.len);
+-		w += puri->host.len;
+ 	}
++	memcpy(w, puri->host.s, puri->host.len);
++	w += puri->host.len;
++	if(puri->port.len > 0) {
++		*w++ = ':';
++		memcpy(w, puri->port.s, puri->port.len);
++		w += puri->port.len;
++	}
++	impu->s = buf;
++	impu->len = w - buf;
++	return 0;
++}
++
++int gruu_public_impu(
++		struct sip_uri *puri, str *ruri, char *buf, int max, str *impu)
++{
++	param_hooks_t hooks;
++	param_t *params = NULL, *p;
++	str pstr, bare;
++	char *w;
++	int n;
++
++	(void)ruri;
++	if(gruu_bare_impu(puri, buf, max, &bare) < 0)
++		return -1;
++	w = buf + bare.len;
+ 	/* keep URI parameters in order, drop gr and sos */
+ 	if(puri->params.len > 0 && puri->params.s) {
+ 		pstr = puri->params;
+diff --git a/src/modules/ims_registrar_scscf/gruu.h b/src/modules/ims_registrar_scscf/gruu.h
+index db218cd76f..379bea9aee 100644
+--- a/src/modules/ims_registrar_scscf/gruu.h
++++ b/src/modules/ims_registrar_scscf/gruu.h
+@@ -111,8 +111,13 @@ int gruu_gr_value(str *instance, char *buf, int max);
+  * \return the length printed, or -1 if it does not fit */
+ int gruu_print_public(char *buf, int max, str *impu, str *instance, int sos);
+ 
++/*! \brief the public user identity of a public GRUU Request-URI without
++ * URI parameters: scheme:[user@]host[:port]
++ * \return 0 and the identity in impu (in buf), or -1 */
++int gruu_bare_impu(struct sip_uri *puri, char *buf, int max, str *impu);
++
+ /*! \brief rebuild the public user identity from a public GRUU Request-URI:
+- * scheme:user@host and all URI parameters except "gr" and "sos"
++ * scheme:[user@]host[:port] and all URI parameters except "gr" and "sos"
+  * \return 0 and the identity in impu (in buf), or -1 */
+ int gruu_public_impu(
+ 		struct sip_uri *puri, str *ruri, char *buf, int max, str *impu);
+diff --git a/src/modules/ims_registrar_scscf/lookup.c b/src/modules/ims_registrar_scscf/lookup.c
+index 039ff71e3f..c2a6ef1341 100644
+--- a/src/modules/ims_registrar_scscf/lookup.c
++++ b/src/modules/ims_registrar_scscf/lookup.c
+@@ -218,16 +218,12 @@ int lookup(struct sip_msg *_m, udomain_t *_d, char *ue_type_c)
+ 	ul.lock_udomain(_d, &aor);
+ 	res = ul.get_impurecord(_d, &aor, &r);
+ 	if(res != 0 && gt.type == GRUU_PUBLIC) {
+-		/* fall back to scheme:user@host if the IMPU is stored without params */
++		/* fall back to the IMPU without URI parameters */
+ 		str bare;
+ 		char bare_buf[GRUU_URI_MAX];
+ 
+-		bare.s = bare_buf;
+-		bare.len = snprintf(bare_buf, sizeof(bare_buf), "%s:%.*s@%.*s",
+-				(_m->parsed_uri.type == SIPS_URI_T) ? "sips" : "sip",
+-				_m->parsed_uri.user.len, _m->parsed_uri.user.s,
+-				_m->parsed_uri.host.len, _m->parsed_uri.host.s);
+-		if(bare.len > 0 && bare.len < (int)sizeof(bare_buf)
++		if(gruu_bare_impu(&_m->parsed_uri, bare_buf, sizeof(bare_buf), &bare)
++						== 0
+ 				&& (bare.len != aor.len
+ 						|| memcmp(bare.s, aor.s, (size_t)bare.len) != 0)) {
+ 			ul.unlock_udomain(_d, &aor);
+@@ -423,14 +419,11 @@ int resolve_gruu(struct sip_msg *_m, udomain_t *_d)
+ 	if(ul.get_impurecord(_d, &impu, &r) != 0) {
+ 		str bare;
+ 
+-		/* fall back to scheme:user@host if the IMPU is stored without params */
+-		bare.s = bare_buf;
+-		bare.len = snprintf(bare_buf, sizeof(bare_buf), "%s:%.*s@%.*s",
+-				(_m->parsed_uri.type == SIPS_URI_T) ? "sips" : "sip",
+-				_m->parsed_uri.user.len, _m->parsed_uri.user.s,
+-				_m->parsed_uri.host.len, _m->parsed_uri.host.s);
+-		if(gt.type == GRUU_PUBLIC && bare.len > 0
+-				&& bare.len < (int)sizeof(bare_buf)
++		/* fall back to the IMPU without URI parameters */
++		if(gt.type == GRUU_PUBLIC
++				&& gruu_bare_impu(
++						   &_m->parsed_uri, bare_buf, sizeof(bare_buf), &bare)
++						   == 0
+ 				&& (bare.len != impu.len
+ 						|| memcmp(bare.s, impu.s, (size_t)bare.len) != 0)) {
+ 			ul.unlock_udomain(_d, &impu);

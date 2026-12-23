@@ -1,0 +1,65 @@
+Release expired contacts when the full reg-info does not fit.
+
+get_reginfo_full() moves the contacts it reports as expired from
+CONTACT_EXPIRE_PENDING_NOTIFY to CONTACT_NOTIFY_READY. With GRUU support
+this was moved after the size check, so when the body exceeds
+reginfo_max_size even without the GRUU elements it returned first. The
+contacts stayed pending, the usrloc timer ran the expire callback for them
+on every pass without deleting them or their IMPU, and every later NOTIFY
+overflowed too. Release them before giving up, as before.
+
+diff --git a/src/modules/ims_registrar_scscf/registrar_notify.c b/src/modules/ims_registrar_scscf/registrar_notify.c
+index 259dfcd38a..bcb1083fd1 100644
+--- a/src/modules/ims_registrar_scscf/registrar_notify.c
++++ b/src/modules/ims_registrar_scscf/registrar_notify.c
+@@ -2504,26 +2504,25 @@ rebuild_full:
+ 	}
+ 
+ 	reginfo_append(&buf, &r_reginfo_e);
+-	if(buf.len >= reginfo_max_size) {
++	if(buf.len >= reginfo_max_size && !reginfo_omit_gruu && reg_gruu_enabled) {
+ 		if(pending_notify_contacts) {
+ 			pkg_free(pending_notify_contacts);
+ 			pending_notify_contacts = 0;
+ 		}
+-		if(!reginfo_omit_gruu && reg_gruu_enabled) {
+-			LM_WARN("full reg-info exceeds reginfo_max_size (%d) with GRUU "
+-					"elements - retrying without them\n",
+-					reginfo_max_size);
+-			reginfo_omit_gruu = 1;
+-			goto rebuild_full;
+-		}
++		LM_WARN("full reg-info exceeds reginfo_max_size (%d) with GRUU "
++				"elements - retrying without them\n",
++				reginfo_max_size);
++		reginfo_omit_gruu = 1;
++		goto rebuild_full;
++	}
++	if(buf.len >= reginfo_max_size) {
+ 		LM_ERR("full reg-info exceeds reginfo_max_size (%d)\n",
+ 				reginfo_max_size);
+-		reginfo_omit_gruu = 0;
+-		pkg_free(bufc);
+-		return x;
+ 	}
+ 
+-	/* only mutate contact state once the body fits */
++	/* the expired contacts are released even when the body does not fit:
++	 * left in CONTACT_EXPIRE_PENDING_NOTIFY, the usrloc timer would never
++	 * delete them and every later NOTIFY would overflow too */
+ 	for(i = 0; i < num_pending_notify_contacts; ++i) {
+ 		ptr = pending_notify_contacts[i];
+ 		ul.lock_contact_slot_i(ptr->sl);
+@@ -2542,6 +2541,12 @@ rebuild_full:
+ 		pkg_free(pending_notify_contacts);
+ 	}
+ 
++	if(buf.len >= reginfo_max_size) {
++		reginfo_omit_gruu = 0;
++		pkg_free(bufc);
++		return x;
++	}
++
+ 	x.s = pkg_malloc(buf.len + 1);
+ 	if(x.s) {
+ 		x.len = buf.len;
